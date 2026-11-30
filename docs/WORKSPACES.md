@@ -1,24 +1,21 @@
 # Workspaces
 
-Suitor separates daily job-search work from profile knowledge and system controls.
+Suitor serves a unified React + TypeScript interface at `/` separating daily job-search execution, profile knowledge, and system controls.
 
 ## Work
 
-- **Applications** tracks active applications, interviews, offers, rejections, follow-ups, and notes.
-- **Scans** runs direct provider discovery and verified URL scoring. Durable pass and close-out decisions stay suppressed across later scans.
-- **Capture** imports pasted application emails and saves roles found through referrals, recruiters, or outside research. It never connects to an inbox automatically.
-- **Resume Studio** stages a canonical master resume and creates profile-backed application packages.
+- **Applications** tracks active applications, interviews, offers, rejections, and withdrawn roles, with `.ics` interview calendar export and an **Application Notes & Timeline** drawer (keyed on normalized `company::role` so notes and events survive tracker re-imports).
+- **Job Board** displays all durable SQLite roles across **Active Scored**, **Needs Full JD**, and **Passed** tabs, plus **Add JD to Score** for background scoring of pasted job descriptions with live queue status and retry controls.
+- **Scans** runs Quick Scan across 34 providers and Verified Scan for full-JD rubric scoring, manages multi-lane LinkedIn search chips (`;` separated), and provides **Browser Activity** controls for both LinkedIn and Google Careers.
+- **Capture** saves outside roles (referrals, recruiter outreach, direct links) with soft-delete support and imports pasted application update emails without connecting to an inbox.
+- **Resume Studio** manages your canonical master resume, editable Markdown working copy, **Tailor for This JD** streaming generation (with `.md` and optional `.docx` export), and searchable package library.
 
 ## Knowledge
 
-- **Learning Insights** summarizes application outcomes, source activity, and durable decisions. These are directional signals, not hard filters.
-- **Assessments** stores PDF and DOCX workplace assessments inside the active profile. Extracted text is soft context only.
-- **Reference Library** shows the canonical profile, operating instructions, and URL-verification rules used by the assistant.
+- **Learning Insights** tracks source counts, durable suppressions, **21-day mature cohort conversion** (separating `<21d` recent open roles from `21d+` silent applications and highlighting silent-rate cautions), and one-click **Source Audits**.
+- **Assessments** stores PDF, DOCX, Markdown, and text work-style assessments inside the profile as soft context for chat and interview prep.
+- **Reference** displays the generated `Candidate Search Profile.md`, `Job Scan Prompt.md`, and `Intake Status.md`.
 
 ## System
 
-**Settings** contains source connections, browser-session controls, backup, calendar export, and data export. Profile editing remains available from Connections and persona-progress prompts.
-
-## Capture Lifecycle
-
-Manual captures are stored in the active profile's SQLite database. Re-saving the same normalized company, role, and URL updates the existing capture. Remove marks the capture as deleted without erasing the audit row; deleted captures are excluded from the workspace and API list.
+- **Settings** houses AI Provider & Cursor SDK configuration, Adzuna API credentials, structured Target Companies & ATS board URLs, 34 provider toggles, custom RSS feeds, Light/Dark theme switching, Setup Wizard access, SQLite backups, and JSON/CSV exports.

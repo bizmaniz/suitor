@@ -18,6 +18,11 @@
  * @property {string} company  May be empty when the source can't expose it
  *                             at the list-page level; populated downstream.
  * @property {string} location May be empty.
+ * @property {string} [compensation] Optional source-disclosed comp text, when available.
+ * @property {string} [description] Optional readable full or partial JD text for downstream verification and scoring.
+ * @property {string} [datePosted] Optional ISO date when the source exposes it.
+ * @property {string} [jobId] Optional stable source-specific job identifier.
+ * @property {string} [applyUrl] Optional source-provided application URL when different from the canonical job URL.
  */
 
 /**
@@ -34,6 +39,7 @@
  * @property {string}             [careers_url]    Public listing URL; consumed by detect().
  * @property {string}             [provider]       Explicit provider id — bypasses detect().
  * @property {('http')}           [transport]      Default: 'http'. Reserved for future transports.
+ * @property {any}                [scan_method]
  */
 
 /**
@@ -48,10 +54,12 @@
  * Options forwarded to the underlying `fetch` call.
  *
  * @typedef {object} FetchOptions
- * @property {number}                [timeoutMs]
- * @property {Object<string,string>} [headers]
- * @property {string}                [method]
- * @property {(string|null)}         [body]
+ * @property {number}                          [timeoutMs]
+ * @property {Object<string,string>}           [headers]
+ * @property {string}                          [method]
+ * @property {(string|null)}                   [body]
+ * @property {('follow'|'error'|'manual')}     [redirect]
+ * @property {boolean}                         [retry]
  */
 
 /**
@@ -62,7 +70,7 @@
  * @typedef {object} Context
  * @property {('http')} transport
  * @property {(url: string, opts?: FetchOptions) => Promise<string>}  fetchText
- * @property {(url: string, opts?: FetchOptions) => Promise<unknown>} fetchJson
+ * @property {(url: string, opts?: FetchOptions) => Promise<any>}     fetchJson
  */
 
 /**
@@ -71,8 +79,8 @@
  *
  * @typedef {object} Provider
  * @property {string} id                                                       Unique across all loaded providers.
- * @property {((entry: PortalEntry) => (DetectHit | null))} [detect]           Optional auto-detection.
- * @property {(entry: PortalEntry, ctx: Context) => Promise<Job[]>} fetch      Required.
+ * @property {((entry: Record<string, any>) => (DetectHit | null))} [detect]   Optional auto-detection.
+ * @property {(entry: Record<string, any>, ctx: Context) => Promise<Job[]>} fetch Required.
  */
 
 export {};

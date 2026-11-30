@@ -10,15 +10,17 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-node@v6
+      - uses: actions/setup-node@v7
         with:
           node-version: "22"
           cache: npm
-      - uses: actions/setup-python@v6
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.x"
       - run: npm ci
       - run: npx playwright install --with-deps chromium
+      - run: npm run react:check
+      - run: npm run check:syntax
       - run: npm run check:clean
       - run: npm run test:regression
       - run: npm audit --audit-level=high

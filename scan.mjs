@@ -2,40 +2,28 @@
 
 /**
  * scan.mjs — Zero-token portal scanner with a plugin-based provider layer.
- *
- * Providers live in providers/*.mjs and are loaded at startup. Each provider
- * exports a default object with:
- *   - id: string — matched against `provider:` in portals.yml
- *   - detect(entry): {url}|null — optional auto-detection from careers_url
- *   - fetch(entry, ctx): [{title,url,company,location}] — required
- *
- * Files prefixed with _ are shared helpers (e.g. _http.mjs) and are never
- * loaded as providers. Adding a new source = drop a *.mjs into providers/,
- * no scan.mjs edits.
- *
- * A tracked_companies entry can set `provider:` explicitly to bypass
- * URL-based auto-detection. The `transport:` field is reserved for future
- * transports — Phase A only ships the http transport.
- *
- * Zero Claude API tokens — pure HTTP + JSON.
- *
- * Usage:
- *   node scan.mjs                  # scan all enabled companies
- *   node scan.mjs --dry-run        # preview without writing files
- *   node scan.mjs --company Cohere # scan a single company
  */
 
 import { readFileSync, writeFileSync, existsSync, mkdirSync, readdirSync, renameSync } from 'fs';
 import { pathToFileURL, fileURLToPath } from 'url';
 import path from 'path';
-import yaml from 'js-yaml';
+import * as yaml from 'js-yaml';
 
 import { makeHttpCtx } from './providers/_http.mjs';
-import { isQuickReject, isSearchResultNoise, readProfileHardRejectPhrases } from './scripts/scan_quality_filters.mjs';
+import { buildCompensationFilter } from './scripts/compensation_filter.mjs';
+import {
+  hasStaleDatedRequisitionTitle,
+  isBlockedJobSource,
+  isIntermediaryPosting,
+  isProfileBlockedSource,
+  isQuickReject,
+  isSearchResultNoise,
+  isSourcePlaceholderCompany,
+  readProfileHardRejectPhrases,
+} from './scripts/scan_quality_filters.mjs';
+import { openJobDb, scoredUrlKeys, urlIdentityKey } from './web/job_db.mjs';
 
 const parseYaml = yaml.load;
-
-// ── Config ──────────────────────────────────────────────────────────
 
 function envValue(name, legacyName, fallback = '') {
   return process.env[name] || (legacyName ? process.env[legacyName] : '') || fallback;
@@ -57,7 +45,6 @@ const EXTERNAL_APPLICATIONS_PATH = envValue('SUITOR_APPLICATIONS_TRACKER', 'SUIT
 const CANDIDATE_FIRST = envValue('SUITOR_CANDIDATE_FIRST', 'SUITOR_CANDIDATE_FIRST', 'candidate');
 const PROVIDERS_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), 'providers');
 
-// Ensure required directories exist (fresh setup)
 mkdirSync(DATA_ROOT, { recursive: true });
 
 const CONCURRENCY = 10;
@@ -69,12 +56,9 @@ function writeTextAtomic(filePath, text, options = {}) {
   renameSync(tmp, filePath);
 }
 
-// ── Provider loading ────────────────────────────────────────────────
-
 async function loadProviders(dir) {
   const providers = new Map();
   if (!existsSync(dir)) return providers;
-  // Alphabetical order so detect() priority is deterministic across machines.
   const entries = readdirSync(dir)
     .filter(f => f.endsWith('.mjs') && !f.startsWith('_'))
     .sort();
@@ -101,9 +85,6 @@ async function loadProviders(dir) {
   return providers;
 }
 
-// Resolve which provider handles a tracked_companies entry.
-// 1. Explicit `provider:` field wins (skips detect()).
-// 2. Otherwise each provider's detect() runs in load order; first hit wins.
 function resolveProvider(entry, providers) {
   if (entry.provider) {
     const p = providers.get(entry.provider);
@@ -128,10 +109,7 @@ function resolveProvider(entry, providers) {
   return null;
 }
 
-// ── Title filter ────────────────────────────────────────────────────
-
-// Word-boundary matching, not substring: short keywords like "ai" must not fire
-// on Maintenance, Retail, Training, or Chairman.
+// Word-boundary matching so short keywords like "ai" do not match Maintenance/Retail/Training.
 export function titleTermMatcher(term) {
   const value = String(term || '').toLowerCase().trim();
   const escaped = value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -144,7 +122,7 @@ function buildTitleFilter(titleFilter) {
   const positive = (titleFilter?.positive || []).map(titleTermMatcher);
   const negative = (titleFilter?.negative || []).map(titleTermMatcher);
 
-  return (title) => {
+  return title => {
     const value = String(title || '');
     const hasPositive = positive.length === 0 || positive.some(re => re.test(value));
     const hasNegative = negative.some(re => re.test(value));
@@ -152,21 +130,12 @@ function buildTitleFilter(titleFilter) {
   };
 }
 
-// ── Location filter ─────────────────────────────────────────────────
-// Optional. If `location_filter` is absent from portals.yml, all locations pass.
-// Semantics:
-//   - Empty location string → pass (don't penalize missing data)
-//   - `block` matches → reject (takes precedence over allow)
-//   - `allow` empty → pass (already cleared block)
-//   - `allow` non-empty → must match at least one keyword
-// All matches are case-insensitive substring.
-
 function buildLocationFilter(locationFilter) {
   if (!locationFilter) return () => true;
   const allow = (locationFilter.allow || []).map(k => k.toLowerCase());
   const block = (locationFilter.block || []).map(k => k.toLowerCase());
 
-  return (location) => {
+  return location => {
     if (!location) return true;
     const lower = location.toLowerCase();
     if (block.length > 0 && block.some(k => lower.includes(k))) return false;
@@ -175,21 +144,41 @@ function buildLocationFilter(locationFilter) {
   };
 }
 
-// ── Dedup ───────────────────────────────────────────────────────────
-
-function loadSeenUrls() {
+// Union SQLite scored URLs with scan-history.tsv so existing scan-history dedupe
+// continues to suppress previously seen jobs even after SQLite stores its first role.
+export function loadSeenUrlKeys(dbPath, historyPath) {
   const seen = new Set();
-
-  // scan-history.tsv
-  if (existsSync(SCAN_HISTORY_PATH)) {
-    const lines = readFileSync(SCAN_HISTORY_PATH, 'utf-8').split('\n');
-    for (const line of lines.slice(1)) { // skip header
-      const url = line.split('\t')[0];
-      if (url) seen.add(url);
+  const addHistory = () => {
+    if (!historyPath || !existsSync(historyPath)) return;
+    const lines = readFileSync(historyPath, 'utf-8').replace(/^\uFEFF/, '').split(/\r?\n/);
+    for (const line of lines.slice(1)) {
+      const url = line.split('\t')[0].trim();
+      if (url) {
+        seen.add(url);
+        const norm = urlIdentityKey(url);
+        if (norm) seen.add(norm);
+      }
+    }
+  };
+  if (dbPath && existsSync(dbPath)) {
+    try {
+      const db = openJobDb(dbPath, { readOnly: true });
+      try {
+        for (const key of scoredUrlKeys(db)) seen.add(key);
+      } finally {
+        db.close();
+      }
+    } catch {
+      // Unreadable or uninitialized DB falls back cleanly to history below.
     }
   }
+  addHistory();
+  return seen;
+}
 
-  // pipeline.md — extract URLs from checkbox lines
+function loadSeenUrls() {
+  const seen = loadSeenUrlKeys(path.resolve(DATA_ROOT, 'suitor.sqlite'), SCAN_HISTORY_PATH);
+
   if (existsSync(PIPELINE_PATH)) {
     const text = readFileSync(PIPELINE_PATH, 'utf-8');
     for (const match of text.matchAll(/- \[[ x]\] (https?:\/\/\S+)/g)) {
@@ -197,16 +186,9 @@ function loadSeenUrls() {
     }
   }
 
-  // applications.md — extract URLs from report links and any inline URLs
-  if (existsSync(APPLICATIONS_PATH)) {
-    const text = readFileSync(APPLICATIONS_PATH, 'utf-8');
-    for (const match of text.matchAll(/https?:\/\/[^\s|)]+/g)) {
-      seen.add(match[0]);
-    }
-  }
-
-  if (existsSync(EXTERNAL_APPLICATIONS_PATH)) {
-    const text = readFileSync(EXTERNAL_APPLICATIONS_PATH, 'utf-8');
+  for (const trackerPath of [APPLICATIONS_PATH, EXTERNAL_APPLICATIONS_PATH]) {
+    if (!trackerPath || !existsSync(trackerPath)) continue;
+    const text = readFileSync(trackerPath, 'utf-8');
     for (const match of text.matchAll(/https?:\/\/[^\s|)]+/g)) {
       seen.add(match[0]);
     }
@@ -216,7 +198,7 @@ function loadSeenUrls() {
 }
 
 function normalizeKey(value) {
-  return value
+  return String(value || '')
     .toLowerCase()
     .replace(/\bpe\b/g, 'private equity')
     .replace(/\brevops\b/g, 'revenue operations')
@@ -231,7 +213,7 @@ function normalizeKey(value) {
 function loadSeenCompanyRoles() {
   const seen = new Set();
   for (const trackerPath of [APPLICATIONS_PATH, EXTERNAL_APPLICATIONS_PATH]) {
-    if (!existsSync(trackerPath)) continue;
+    if (!trackerPath || !existsSync(trackerPath)) continue;
     const text = readFileSync(trackerPath, 'utf-8');
     let headers = null;
     for (const line of text.split(/\r?\n/)) {
@@ -249,7 +231,6 @@ function loadSeenCompanyRoles() {
       if (company && role) seen.add(`${company}::${role}`);
     }
 
-    // Parse the profile tracker headings: ### Company - Role
     for (const match of text.matchAll(/^###\s+(.+?)\s+[–—-]\s+(.+)$/gm)) {
       const company = normalizeKey(match[1]);
       const role = normalizeKey(match[2]);
@@ -295,6 +276,7 @@ function builtinEntries(config) {
   return (config.builtin_queries || [])
     .filter(query => query.enabled !== false)
     .map(query => ({
+      ...query,
       name: query.name,
       scan_method: 'builtin',
       url: query.url,
@@ -308,6 +290,7 @@ function rssEntries(config) {
   return (config.rss_feeds || [])
     .filter(feed => feed.enabled !== false)
     .map(feed => ({
+      ...feed,
       name: feed.name,
       scan_method: 'rss',
       url: feed.url || feed.feed_url,
@@ -328,7 +311,17 @@ function museEntries(config) {
     }));
 }
 
-// ── Pipeline writer ─────────────────────────────────────────────────
+function himalayasEntries(config) {
+  return (config.himalayas_queries || [])
+    .filter(query => query.enabled !== false)
+    .map(query => ({
+      ...query,
+      name: query.name || 'Himalayas Remote',
+      scan_method: 'himalayas',
+      enabled: true,
+      limit: query.limit || 10,
+    }));
+}
 
 function appendToPipeline(offers) {
   if (offers.length === 0) return;
@@ -337,11 +330,9 @@ function appendToPipeline(offers) {
     ? readFileSync(PIPELINE_PATH, 'utf-8')
     : '# Pipeline\n\n## Pendientes\n\n## Procesadas\n';
 
-  // Find "## Pendientes" section and append after it
   const marker = '## Pendientes';
   const idx = text.indexOf(marker);
   if (idx === -1) {
-    // No Pendientes section — append at end before Procesadas
     const procIdx = text.indexOf('## Procesadas');
     const insertAt = procIdx === -1 ? text.length : procIdx;
     const block = `\n${marker}\n\n` + offers.map(o =>
@@ -349,7 +340,6 @@ function appendToPipeline(offers) {
     ).join('\n') + '\n\n';
     text = text.slice(0, insertAt) + block + text.slice(insertAt);
   } else {
-    // Find the end of existing Pendientes content (next ## or end)
     const afterMarker = idx + marker.length;
     const nextSection = text.indexOf('\n## ', afterMarker);
     const insertAt = nextSection === -1 ? text.length : nextSection;
@@ -364,9 +354,6 @@ function appendToPipeline(offers) {
 }
 
 function appendToScanHistory(offers, date) {
-  // Ensure file + header exist. Location appended as 7th column for non-breaking
-  // backward compat — older scan-history.tsv files with 6 columns still parse fine
-  // since loadSeenUrls only reads column 0.
   const existing = existsSync(SCAN_HISTORY_PATH)
     ? readFileSync(SCAN_HISTORY_PATH, 'utf-8').replace(/\s*$/, '\n')
     : 'url\tfirst_seen\tportal\ttitle\tcompany\tstatus\tlocation\n';
@@ -377,8 +364,6 @@ function appendToScanHistory(offers, date) {
 
   writeTextAtomic(SCAN_HISTORY_PATH, existing + lines);
 }
-
-// ── Parallel fetch with concurrency limit ───────────────────────────
 
 async function parallelFetch(tasks, limit) {
   const results = [];
@@ -396,8 +381,6 @@ async function parallelFetch(tasks, limit) {
   return results;
 }
 
-// ── Main ────────────────────────────────────────────────────────────
-
 async function main() {
   const args = process.argv.slice(2);
   const dryRun = args.includes('--dry-run');
@@ -406,20 +389,19 @@ async function main() {
   const companyFlag = args.indexOf('--company');
   const filterCompany = companyFlag !== -1 ? args[companyFlag + 1]?.toLowerCase() : null;
 
-  // 1. Load providers
   const providers = await loadProviders(PROVIDERS_DIR);
   if (providers.size === 0) {
     console.error('Error: no providers loaded from providers/');
     process.exit(1);
   }
 
-  // 2. Read portals.yml
   if (!existsSync(PORTALS_PATH)) {
     console.error('Error: portals.yml not found. Run onboarding first.');
     process.exit(1);
   }
 
-  const config = parseYaml(readFileSync(PORTALS_PATH, 'utf-8'));
+  const config = parseYaml(readFileSync(PORTALS_PATH, 'utf-8')) || {};
+  const enabledProviderMap = config.providers && typeof config.providers === 'object' ? config.providers : null;
   const trackedCompanies = (config.tracked_companies || [])
     .filter(company => !(noWebsearch && (
       company.scan_method === 'websearch'
@@ -431,6 +413,7 @@ async function main() {
     ...builtinEntries(config),
     ...rssEntries(config),
     ...museEntries(config),
+    ...himalayasEntries(config),
     ...(config.search_queries || [])
       .filter(query => query.enabled !== false && !noWebsearch)
       .map(query => ({
@@ -442,11 +425,12 @@ async function main() {
   ];
   const titleFilter = buildTitleFilter(config.title_filter);
   const locationFilter = buildLocationFilter(config.location_filter);
+  const compFilter = buildCompensationFilter(config.compensation_filter);
+  const blockedSources = config.quality_filter?.blocked_sources || config.blocked_sources || [];
   const excludedCompanies = excludedCompanyNames(config);
   const keywordExclusions = excludedKeywords(config);
   const profileRejectPhrases = readProfileHardRejectPhrases(PROFILE_ROOT, CANDIDATE_FIRST);
 
-  // 3. Resolve a provider for each enabled company
   const targets = [];
   let skippedCount = 0;
   const resolveErrors = [];
@@ -460,6 +444,10 @@ async function main() {
     const resolved = resolveProvider(company, providers);
     if (!resolved) { skippedCount++; continue; }
     if (resolved.error) { resolveErrors.push({ company: company.name, error: resolved.error }); continue; }
+    if (enabledProviderMap && enabledProviderMap[resolved.provider.id] === false) {
+      skippedCount++;
+      continue;
+    }
     targets.push({ ...company, _provider: resolved.provider });
   }
 
@@ -468,15 +456,14 @@ async function main() {
     if (dryRun) console.log('(dry run — no files will be written)\n');
   }
 
-  // 4. Load dedup sets
   const seenUrls = loadSeenUrls();
   const seenCompanyRoles = loadSeenCompanyRoles();
 
-  // 5. Fetch from each target
   const date = new Date().toISOString().slice(0, 10);
   let totalFound = 0;
   let totalFilteredTitle = 0;
   let totalFilteredLocation = 0;
+  let totalFilteredComp = 0;
   let totalExcludedCompany = 0;
   let totalDupes = 0;
   const newOffers = [];
@@ -497,13 +484,19 @@ async function main() {
       bySource[provider.id].found += jobs.length;
 
       for (const job of jobs) {
-        if (!titleFilter(job.title)) {
+        if (!titleFilter(job.title) || hasStaleDatedRequisitionTitle(job.title)) {
           totalFilteredTitle++;
           bySource[provider.id].filtered++;
           continue;
         }
         if (!locationFilter(job.location)) {
           totalFilteredLocation++;
+          bySource[provider.id].filtered++;
+          continue;
+        }
+        const compOutcome = compFilter(job);
+        if (!compOutcome.passes) {
+          totalFilteredComp++;
           bySource[provider.id].filtered++;
           continue;
         }
@@ -517,12 +510,20 @@ async function main() {
           bySource[provider.id].filtered++;
           continue;
         }
-        if (isSearchResultNoise(job) || isQuickReject(job, profileRejectPhrases)) {
+        if (
+          isSearchResultNoise(job)
+          || isBlockedJobSource(job)
+          || isIntermediaryPosting(job)
+          || isSourcePlaceholderCompany(job.company)
+          || isProfileBlockedSource(job, blockedSources)
+          || isQuickReject(job, profileRejectPhrases)
+        ) {
           totalFilteredTitle++;
           bySource[provider.id].filtered++;
           continue;
         }
-        if (seenUrls.has(job.url)) {
+        const normUrl = urlIdentityKey(job.url);
+        if (seenUrls.has(job.url) || (normUrl && seenUrls.has(normUrl))) {
           totalDupes++;
           bySource[provider.id].dupes++;
           continue;
@@ -533,12 +534,11 @@ async function main() {
           bySource[provider.id].dupes++;
           continue;
         }
-        // Mark as seen to avoid intra-scan dupes
         seenUrls.add(job.url);
+        if (normUrl) seenUrls.add(normUrl);
         seenCompanyRoles.add(key);
-        // Source label keeps the `${provider.id}-api` suffix so existing
-        // scan-history.tsv rows continue to match for dedup.
-        newOffers.push({ ...job, source: `${provider.id}-api` });
+        const enriched = compOutcome.warning ? { ...job, compWarning: compOutcome.warning } : job;
+        newOffers.push({ ...enriched, source: `${provider.id}-api` });
         bySource[provider.id].added++;
       }
     } catch (err) {
@@ -551,7 +551,6 @@ async function main() {
 
   await parallelFetch(tasks, CONCURRENCY);
 
-  // 6. Write results
   if (!dryRun && newOffers.length > 0) {
     appendToPipeline(newOffers);
     appendToScanHistory(newOffers, date);
@@ -564,6 +563,7 @@ async function main() {
       totalFound,
       totalFilteredTitle,
       totalFilteredLocation,
+      totalFilteredComp,
       totalExcludedCompany,
       totalDupes,
       bySource,
@@ -573,7 +573,6 @@ async function main() {
     return;
   }
 
-  // 7. Print summary
   console.log(`\n${'━'.repeat(45)}`);
   console.log(`Portal Scan — ${date}`);
   console.log(`${'━'.repeat(45)}`);
@@ -581,6 +580,7 @@ async function main() {
   console.log(`Total jobs found:      ${totalFound}`);
   console.log(`Filtered by title:     ${totalFilteredTitle} removed`);
   console.log(`Filtered by location:  ${totalFilteredLocation} removed`);
+  if (totalFilteredComp) console.log(`Filtered by comp:      ${totalFilteredComp} removed`);
   if (totalExcludedCompany) console.log(`Company exclusions:    ${totalExcludedCompany} removed`);
   console.log(`Duplicates:            ${totalDupes} skipped`);
   console.log(`New offers added:      ${newOffers.length}`);
@@ -601,21 +601,17 @@ async function main() {
 
   if (newOffers.length === 0) return;
 
-  if (newOffers.length > 0) {
-    console.log('\nNew offers:');
-    for (const o of newOffers) {
-      console.log(`  + ${o.company} | ${o.title} | ${o.location || 'N/A'}`);
-    }
-    if (dryRun) {
-      console.log('\n(dry run — run without --dry-run to save results)');
-      console.log(`\nUse "Run verified agent scan" to verify each URL and score the shortlist against ${CANDIDATE_FIRST}'s profile.`);
-    } else {
-      console.log(`\nResults saved to ${PIPELINE_PATH} and ${SCAN_HISTORY_PATH}`);
-      console.log(`\nUse "Run verified agent scan" to verify each URL and score the shortlist against ${CANDIDATE_FIRST}'s profile.`);
-    }
-    return;
+  console.log('\nNew offers:');
+  for (const o of newOffers) {
+    console.log(`  + ${o.company} | ${o.title} | ${o.location || 'N/A'}`);
   }
-
+  if (dryRun) {
+    console.log('\n(dry run — run without --dry-run to save results)');
+    console.log(`\nUse "Run verified agent scan" to verify each URL and score the shortlist against ${CANDIDATE_FIRST}'s profile.`);
+  } else {
+    console.log(`\nResults saved to ${PIPELINE_PATH} and ${SCAN_HISTORY_PATH}`);
+    console.log(`\nUse "Run verified agent scan" to verify each URL and score the shortlist against ${CANDIDATE_FIRST}'s profile.`);
+  }
 }
 
 const isMain = Boolean(process.argv[1])

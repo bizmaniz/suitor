@@ -3,6 +3,7 @@
 
 import { existsSync, readFileSync } from 'fs';
 import { resolve } from 'path';
+import { passesIncludeExclude } from './_filters.mjs';
 
 function envValue(name) {
   if (process.env[name]) return process.env[name];
@@ -22,12 +23,25 @@ function apiUrl(entry, page = 1) {
     app_id: envValue('ADZUNA_APP_ID'),
     app_key: envValue('ADZUNA_APP_KEY'),
     results_per_page: String(entry.adzuna_results_per_page || 50),
-    what: String(entry.adzuna_what || 'Director Operations OR Chief of Staff OR Director Integration'),
-    where: String(entry.adzuna_where || 'Atlanta OR Remote'),
+    what: String(entry.adzuna_what || ''),
+    where: String(entry.adzuna_where || 'Remote'),
     'content-type': 'application/json',
   });
   const country = String(entry.adzuna_country || 'us').toLowerCase();
   return `https://api.adzuna.com/v1/api/jobs/${country}/search/${page}?${params}`;
+}
+
+function money(value) {
+  const number = Number(value);
+  if (!Number.isFinite(number) || number <= 0) return '';
+  return `$${Math.round(number).toLocaleString('en-US')}`;
+}
+
+function compensation(job = {}) {
+  const min = money(job.salary_min);
+  const max = money(job.salary_max);
+  if (min && max && min !== max) return `${min} - ${max}`;
+  return min || max || '';
 }
 
 /** @type {Provider} */
@@ -40,7 +54,6 @@ export default {
 
   async fetch(entry, ctx) {
     if (!hasKeys()) {
-      console.error('Adzuna disabled (no API key)');
       return [];
     }
     const jobs = [];
@@ -51,11 +64,21 @@ export default {
       jobs.push(...results);
       if (!results.length) break;
     }
+    const includeTerms = entry.adzuna_include_terms || entry.include_terms;
+    const excludeTerms = entry.adzuna_exclude_terms || entry.exclude_terms;
     return jobs.map(job => ({
       title: job.title || '',
       url: job.redirect_url || '',
       company: job.company?.display_name || entry.name,
       location: job.location?.display_name || '',
-    })).filter(job => job.title && job.url);
+      compensation: compensation(job),
+      description: job.description || '',
+    })).filter(job => job.title && job.url && passesIncludeExclude([
+      job.title,
+      job.company,
+      job.location,
+      job.compensation,
+      job.description,
+    ].join(' '), includeTerms, excludeTerms));
   },
 };

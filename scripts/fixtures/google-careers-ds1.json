@@ -1,0 +1,43 @@
+{
+  "key": "ds:1",
+  "hash": "sanitized-google-careers-fixture",
+  "data": [[
+    [
+      "107877739452605126",
+      "Chief of Staff, YouTube",
+      "https://www.google.com/about/careers/applications/signin?jobId=107877739452605126",
+      [null, "<ul><li>Drive strategy and operations for YouTube.</li><li>Build executive operating cadence.</li></ul>"],
+      [null, "<h3>Minimum qualifications:</h3><ul><li>15 years of experience.</li></ul>"],
+      "projects/gweb-careers-proto/companies/youtube",
+      null,
+      "YouTube",
+      "en-US",
+      [["San Bruno, CA, USA", ["YouTube San Bruno"], "San Bruno", "94066", "CA", "US"]],
+      [null, "<p>Run operating cadence and executive decision support.</p>US: $222000 - $309000 (USD) + 25% bonus target + equity + benefits"],
+      null,
+      1787011200000,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      [null, "<p>Executive operations and cross-functional leadership.</p>"],
+      [null, "<p>Experience advising senior executives is preferred.</p>"]
+    ],
+    [
+      "222",
+      "Software Engineer, Infrastructure",
+      "https://www.google.com/about/careers/applications/signin?jobId=222",
+      [null, "<p>Build systems and collaborate with strategy and operations.</p>"],
+      [null, "<p>Software engineering experience.</p>"],
+      "projects/gweb-careers-proto/companies/google",
+      null,
+      "Google",
+      "en-US",
+      [["Mountain View, CA, USA"]],
+      [null, "<p>Engineering role.</p>"]
+    ]
+  ]],
+  "sideChannel": {}
+}

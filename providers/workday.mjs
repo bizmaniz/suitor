@@ -41,6 +41,29 @@ function searchTexts(entry) {
   return ['Director Operations', 'Chief of Staff', 'Integration', 'VP Operations'];
 }
 
+function asTerms(value) {
+  if (Array.isArray(value)) return value.map(v => String(v || '').trim().toLowerCase()).filter(Boolean);
+  if (typeof value === 'string') return value.split(',').map(v => v.trim().toLowerCase()).filter(Boolean);
+  return [];
+}
+
+function haystack(job = {}, entry = {}) {
+  return [
+    job.title,
+    job.locationsText,
+    entry.workday_default_location,
+    job.bulletFields?.join?.(' '),
+    job.postedOn,
+  ].filter(Boolean).join(' ').toLowerCase();
+}
+
+function matchesTerms(job, entry, includeTerms, excludeTerms) {
+  const text = haystack(job, entry);
+  if (includeTerms.length && !includeTerms.some(term => text.includes(term))) return false;
+  if (excludeTerms.length && excludeTerms.some(term => text.includes(term))) return false;
+  return true;
+}
+
 /** @type {Provider} */
 export default {
   id: 'workday',
@@ -56,6 +79,8 @@ export default {
     const limit = Math.min(Number(entry.workday_limit || 20), 20);
     const maxPages = Number(entry.workday_max_pages || 5);
     const locale = String(entry.workday_locale || 'en-US');
+    const includeTerms = asTerms(entry.workday_include_terms || entry.include_terms);
+    const excludeTerms = asTerms(entry.workday_exclude_terms || entry.exclude_terms);
     const seen = new Set();
     const jobs = [];
 
@@ -79,6 +104,7 @@ export default {
         });
         const postings = Array.isArray(json?.jobPostings) ? json.jobPostings : [];
         for (const job of postings) {
+          if (!matchesTerms(job, entry, includeTerms, excludeTerms)) continue;
           const url = postingUrl(job, parsed, locale);
           if (!url || seen.has(url)) continue;
           seen.add(url);

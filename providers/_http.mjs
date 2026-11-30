@@ -4,9 +4,23 @@
 import { assertSafeFetchUrl, strictUrlFetchEnabled } from './_url_safety.mjs';
 
 const DEFAULT_TIMEOUT_MS = 10_000;
-const DEFAULT_USER_AGENT = 'Mozilla/5.0 (compatible; Suitor/1.0)';
+const RETRY_TIMEOUT_MS = 45_000;
+const DEFAULT_USER_AGENT = 'Mozilla/5.0 (compatible; Suitor/1.2)';
 
-async function fetchWithTimeout(url, { timeoutMs = DEFAULT_TIMEOUT_MS, headers = {}, method = 'GET', body = null, redirect = 'follow' } = {}) {
+function isTransientFetchError(err) {
+  if (err?.status) return false;
+  const text = [
+    err?.name,
+    err?.code,
+    err?.cause?.code,
+    err?.message,
+    String(err || ''),
+  ].filter(Boolean).join(' ');
+  if (/Blocked (?:URL|private)|redirect (?:blocked|limit exceeded)/i.test(text)) return false;
+  return /\b(AbortError|ECONNRESET|ETIMEDOUT|EAI_AGAIN|ENOTFOUND)\b|aborted|abort|timeout|timed out|fetch failed/i.test(text);
+}
+
+async function fetchWithTimeoutOnce(url, { timeoutMs = DEFAULT_TIMEOUT_MS, headers = {}, method = 'GET', body = null, redirect = 'follow' } = {}) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
@@ -45,6 +59,19 @@ async function fetchWithTimeout(url, { timeoutMs = DEFAULT_TIMEOUT_MS, headers =
     return res;
   } finally {
     clearTimeout(timer);
+  }
+}
+
+async function fetchWithTimeout(url, opts = {}) {
+  try {
+    return await fetchWithTimeoutOnce(url, opts);
+  } catch (err) {
+    if (opts?.retry === false || !isTransientFetchError(err)) throw err;
+    const retryOpts = {
+      ...opts,
+      timeoutMs: Math.max(Number(opts?.timeoutMs || DEFAULT_TIMEOUT_MS), RETRY_TIMEOUT_MS),
+    };
+    return await fetchWithTimeoutOnce(url, retryOpts);
   }
 }
 

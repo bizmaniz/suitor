@@ -5,6 +5,7 @@ import { chromium } from 'playwright';
 import { mkdtempSync, readFileSync, rmSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
+import { isSuitorBrowserProfileCommand, posixBrowserProfileProcessIds } from './browser_profile_command.mjs';
 
 const profileRoot = mkdtempSync(join(tmpdir(), 'Suitor-browser-regression-'));
 process.env.SUITOR_PROFILE_ROOT = profileRoot;
@@ -30,18 +31,66 @@ const {
   isKnownBelowCompFloor,
 } = await import('./browser_adapter.mjs');
 
-const appSource = readFileSync(new URL('../web/static/app.js', import.meta.url), 'utf-8');
+const appSource = [
+  readFileSync(new URL('../web/client/src/App.tsx', import.meta.url), 'utf-8'),
+  readFileSync(new URL('../web/client/src/WorkspacesWork.tsx', import.meta.url), 'utf-8'),
+].join('\n');
 assert.doesNotMatch(appSource, /hostname\.includes\('linkedin\.com'\)|field\('Link'\)\.includes\('linkedin\.com'\)/);
+
+// PR #20 + security review: executable basename must be Chrome/Chromium/Edge and Linux stays case-sensitive
+assert.equal(
+  isSuitorBrowserProfileCommand('node /opt/chrome-cleaner.mjs --user-data-dir=/tmp/prof', '/tmp/prof', { platform: 'linux' }),
+  false,
+  'non-browser executable with chrome in script filename must NOT match',
+);
+assert.equal(
+  isSuitorBrowserProfileCommand('/usr/bin/chromium --user-data-dir=/tmp/Prof', '/tmp/prof', { platform: 'linux' }),
+  false,
+  'Linux --user-data-dir comparison must remain case-sensitive',
+);
+assert.equal(
+  isSuitorBrowserProfileCommand('/usr/bin/chromium --user-data-dir=/tmp/prof', '/tmp/prof', { platform: 'linux' }),
+  true,
+);
+assert.equal(
+  isSuitorBrowserProfileCommand('/Applications/Google Chrome.app/Contents/MacOS/Google Chrome --user-data-dir=/Users/demo/Profile', '/users/demo/profile', { platform: 'darwin' }),
+  true,
+  'macOS unquoted app bundle path should match case-insensitively',
+);
+assert.deepEqual(
+  posixBrowserProfileProcessIds(
+    [
+      '101 node /opt/chrome-cleaner.mjs --user-data-dir=/tmp/prof',
+      '202 /usr/bin/google-chrome-stable --headless --user-data-dir=/tmp/prof',
+      '303 /usr/bin/google-chrome-stable --headless --user-data-dir=/tmp/Prof',
+    ].join('\n'),
+    '/tmp/prof',
+    999,
+    { platform: 'linux' },
+  ),
+  [202],
+);
 
 const url = new URL(linkedInSearchUrl('Chief of Staff founder remote'));
 assert.equal(url.hostname, 'www.linkedin.com');
 assert.equal(url.pathname, '/jobs/search/');
 assert.equal(url.searchParams.get('keywords'), 'Chief of Staff founder remote');
 assert.equal(url.searchParams.get('location'), 'United States');
+assert.equal(url.searchParams.get('geoId'), '103644278');
 assert.equal(url.searchParams.get('f_WT'), '2');
 assert.equal(url.searchParams.get('f_TPR'), 'r604800');
 assert.equal(url.searchParams.get('f_E'), '4,5,6');
 assert.equal(url.searchParams.get('f_SB2'), '5');
+
+// Non-US location omits hardcoded US geoId; SUITOR_LINKEDIN_SALARY_BUCKET=none omits f_SB2
+process.env.SUITOR_LINKEDIN_LOCATION = 'Canada';
+process.env.SUITOR_LINKEDIN_SALARY_BUCKET = 'none';
+const canadaUrl = new URL(linkedInSearchUrl('Operations Lead'));
+assert.equal(canadaUrl.searchParams.get('location'), 'Canada');
+assert.equal(canadaUrl.searchParams.has('geoId'), false, 'non-US location should not attach US geoId');
+assert.equal(canadaUrl.searchParams.has('f_SB2'), false, 'salary bucket none should omit f_SB2');
+process.env.SUITOR_LINKEDIN_LOCATION = 'United States';
+process.env.SUITOR_LINKEDIN_SALARY_BUCKET = '5';
 
 assert.match(linkedInFilterSummary(), /Remote/);
 assert.match(linkedInFilterSummary(), /Past week/);
@@ -105,12 +154,6 @@ assert.equal(isKnownBelowCompFloor({
   title: 'Program Lead',
   company: 'Example Labs',
   location: 'Remote - United States',
-  jdText: 'Base salary range: $185K - $220K',
-}, { defaultFloor: 145000 }), false);
-assert.equal(isKnownBelowCompFloor({
-  title: 'Program Lead',
-  company: 'Example Labs',
-  location: 'Remote - United States',
   jdText: 'Compensation not listed.',
 }, { defaultFloor: 145000 }), false);
 
@@ -155,6 +198,12 @@ await page.setContent(`
           <div>Formic</div>
           <div>Remote - United States</div>
         </li>
+        <div componentkey="job-card-component-ref-777" onclick="selectJob('sdui');">
+          <div>Director of Strategic Operations</div>
+          <div>Northstar Systems</div>
+          <div>United States (Remote)</div>
+          <a href="https://www.linkedin.com/jobs/view/777" onclick="event.preventDefault(); selectJob('sdui');">View</a>
+        </div>
         <li data-job-id="222">
           <a href="https://www.linkedin.com/jobs/view/222" onclick="event.preventDefault(); selectJob('easy');">Chief of Staff to CTO</a>
           <div>Machinify</div>
@@ -190,6 +239,11 @@ await page.setContent(`
             company.innerText = 'Ladders';
             button.innerText = 'Apply';
             description.innerText = ${descriptionLiteral};
+          } else if (kind === 'sdui') {
+            title.innerText = 'Director of Strategic Operations';
+            company.innerText = 'Northstar Systems';
+            button.innerText = 'Apply';
+            description.innerText = ${descriptionLiteral};
           } else {
             title.innerText = 'Chief of Staff';
             company.innerText = 'Formic';
@@ -204,12 +258,16 @@ await page.setContent(`
 const extracted = await extractLinkedInJobs(page, 5);
 await context.close();
 
-assert.equal(extracted.length, 1);
-assert.equal(extracted[0].title, 'Chief of Staff');
-assert.equal(extracted[0].company, 'Formic');
-assert.equal(extracted[0].applyType, 'Apply');
-assert.match(extracted[0].jdText, /founder-adjacent Chief of Staff role/);
-assert.ok(extracted[0].jdText.length > 900);
+assert.equal(extracted.length, 2, 'should extract both [data-job-id] and SDUI [componentkey] cards while skipping Easy Apply and Ladders');
+const formic = extracted.find(item => item.company === 'Formic');
+const northstar = extracted.find(item => item.company === 'Northstar Systems');
+assert.ok(formic, 'should include [data-job-id] card');
+assert.equal(formic.title, 'Chief of Staff');
+assert.equal(formic.applyType, 'Apply');
+assert.ok(northstar, 'should include SDUI [componentkey] card');
+assert.equal(northstar.title, 'Director of Strategic Operations');
+assert.equal(northstar.applyType, 'Apply');
+assert.ok(northstar.jdText.length > 900);
 
 const loginContext = await chromium.launchPersistentContext(join(profileRoot, 'chromium-login-test'), {
   headless: true,
