@@ -11,6 +11,47 @@ import { DatabaseSync } from 'node:sqlite';
 import { config, saveConfig, detectCli, onboardingStatus } from './config.mjs';
 import { assertSafeFetchUrl } from '../providers/_url_safety.mjs';
 import { localEvaluationDecision } from '../scripts/scan_quality_filters.mjs';
+import { posixBrowserProfileProcessIds } from '../scripts/browser_profile_command.mjs';
+import {
+  deleteJdJob,
+  identityKeyFor,
+  listJdJobs,
+  openJobDb,
+  persistJdJob,
+  stopOwnedScoringProcess,
+} from './job_db.mjs';
+import {
+  loadProviderSecrets,
+  saveProviderSecretsFile,
+  restrictPrivateFile,
+  cursorApiKeyFrom,
+  childEnvForCli,
+  childEnvForCursorScan,
+  childEnvForAdzunaScan as buildAdzunaChildEnv,
+  nodeVersionAtLeast,
+} from './provider_secrets.mjs';
+import { completeCursorPrompt, resolveCursorModel, streamCursorPrompt } from './cursor_agent.mjs';
+import { collectCursorContext, formatCursorContextMarkdown, resolveSafeUploadAttachmentPath } from './cursor_context.mjs';
+import { claudeTextOnlyArgs } from './claude_cli.mjs';
+import { providerDisplayName, runSelectedTailoring, sanitizeWebLlmPatch } from './llm_routing.mjs';
+import { splitQueries, MAX_SEARCH_LANES } from '../scripts/linkedin_lanes.mjs';
+import {
+  classifyBoardUrl,
+  generatedTargetCompanyEntries,
+  linkedInFallbackCompanies,
+  targetCompanyList,
+  targetCompanyNames,
+} from './target_companies.mjs';
+import {
+  addTimelineEntry,
+  applicationNoteCounts,
+  deleteTimelineEntry,
+  ensureApplicationNotesSchema,
+  readApplicationNotes,
+  upsertApplicationNotes,
+} from './application_notes.mjs';
+import { buildScanView } from './scan-view.mjs';
+import { readCachedSourceAudit, runSourceAudit } from '../scripts/source_tuning.mjs';
 
 const APP_ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)));
 const SOURCE_ROOT = resolve(APP_ROOT, '..');
@@ -134,6 +175,7 @@ const BROWSER_ROOT = resolve(DATA_ROOT, 'browser');
 const BROWSER_STATUS_PATH = resolve(BROWSER_ROOT, 'status.json');
 const BROWSER_SCREENSHOT_PATH = resolve(BROWSER_ROOT, 'latest.png');
 const BROWSER_RESULTS_PATH = resolve(BROWSER_ROOT, 'linkedin-results.json');
+const GOOGLE_RESULTS_PATH = resolve(BROWSER_ROOT, 'google-results.json');
 const BROWSER_CANCEL_PATH = resolve(BROWSER_ROOT, 'cancel.flag');
 const BROWSER_PROFILE_DIR = resolve(BROWSER_ROOT, 'chromium-profile');
 
@@ -183,9 +225,87 @@ const AUTH_FAILURE_LIMIT = Number(process.env.SUITOR_AUTH_FAILURE_LIMIT || 5);
 const AUTH_FAILURE_WINDOW_MS = Number(process.env.SUITOR_AUTH_FAILURE_WINDOW_MS || 5 * 60 * 1000);
 const authFailures = new Map();
 
-function localClaudeEnv() {
+const PROVIDER_SECRETS_PATH = resolve(DATA_ROOT, 'provider-secrets.json');
+const MAX_PROVIDER_SECRET_LENGTH = 200;
+let providerSecretsUnreadable = '';
+
+function providerSecrets() {
+  const loaded = loadProviderSecrets(PROVIDER_SECRETS_PATH);
+  providerSecretsUnreadable = loaded.error || '';
+  if (providerSecretsUnreadable) console.error(`Suitor: cannot read ${PROVIDER_SECRETS_PATH} - ${providerSecretsUnreadable}`);
+  return loaded.secrets;
+}
+
+function saveProviderSecrets(next) {
+  providerSecrets();
+  if (providerSecretsUnreadable) {
+    const err = new Error(`Refusing to overwrite ${PROVIDER_SECRETS_PATH} (${providerSecretsUnreadable}). Move or repair the file, then save again.`);
+    err.statusCode = 409;
+    throw err;
+  }
+  mkdirSync(DATA_ROOT, { recursive: true });
+  saveProviderSecretsFile(PROVIDER_SECRETS_PATH, next);
+  restrictPrivateFile(PROVIDER_SECRETS_PATH);
+}
+
+function cursorApiKey() {
+  return cursorApiKeyFrom(process.env, providerSecrets());
+}
+
+function cursorFromEnvironment() {
+  return Boolean(String(process.env.CURSOR_API_KEY || '').trim());
+}
+
+function cursorConfigured() {
+  return Boolean(cursorApiKey());
+}
+
+function cursorKeyHint() {
+  const key = cursorApiKey();
+  return key ? `${key.slice(0, 4)}…` : '';
+}
+
+function adzunaKeys() {
+  const stored = providerSecrets().adzuna || {};
   return {
-    ...process.env,
+    appId: String(process.env.ADZUNA_APP_ID || stored.appId || '').trim(),
+    appKey: String(process.env.ADZUNA_APP_KEY || stored.appKey || '').trim(),
+  };
+}
+
+function adzunaFromEnvironment() {
+  return Boolean(String(process.env.ADZUNA_APP_ID || '').trim() || String(process.env.ADZUNA_APP_KEY || '').trim());
+}
+
+function adzunaConfigured() {
+  const { appId, appKey } = adzunaKeys();
+  return Boolean(appId && appKey);
+}
+
+function adzunaSearchSettings(current = config) {
+  const stored = current.connections?.adzunaSearch || {};
+  return {
+    what: String(stored.what || '').slice(0, 200),
+    where: String(stored.where || 'Remote').slice(0, 120),
+    country: (String(stored.country || 'us').toLowerCase().match(/^[a-z]{2}$/) || ['us'])[0],
+  };
+}
+
+function childEnvForAdzunaScan(baseEnv = localClaudeEnv()) {
+  return buildAdzunaChildEnv(baseEnv, {
+    adzuna: adzunaKeys(),
+    provider: String(config.llm?.provider || ''),
+  });
+}
+
+function localClaudeEnv() {
+  const env = {
+    ...childEnvForCli(process.env, { provider: String(config.llm?.provider || '') }),
+    SUITOR_LLM_PROVIDER: String(config.llm?.provider || 'openai'),
+    SUITOR_LLM_MODEL: String(config.llm?.model || ''),
+    SUITOR_CURSOR_MODEL: String(config.llm?.cursorModel || ''),
+    SUITOR_CLAUDE_BIN: String(config.llm?.claudeBin || process.env.SUITOR_CLAUDE_BIN || ''),
+    SUITOR_CODEX_BIN: String(config.llm?.codexBin || process.env.SUITOR_CODEX_BIN || ''),
     SUITOR_CONFIG_DIR: config.configDir,
     SUITOR_PROFILE_ROOT: PROFILE_ROOT,
     SUITOR_RUNTIME_ROOT: DATA_ROOT,
@@ -201,6 +321,10 @@ function localClaudeEnv() {
     OTEL_SDK_DISABLED: 'true',
     DO_NOT_TRACK: '1',
   };
+  delete env.CURSOR_API_KEY;
+  delete env.ADZUNA_APP_ID;
+  delete env.ADZUNA_APP_KEY;
+  return env;
 }
 
 let pythonBinCache;
@@ -256,7 +380,7 @@ function runPythonExtraction(args, ext) {
     }
     let stderr = '';
     let settled = false;
-    const child = spawn(pythonBin, args, { stdio: ['ignore', 'ignore', 'pipe'] });
+    const child = spawn(pythonBin, args, { env: localClaudeEnv(), stdio: ['ignore', 'ignore', 'pipe'] });
     const timer = setTimeout(() => {
       if (settled) return;
       settled = true;
@@ -299,8 +423,16 @@ const mimeTypes = {
   '.html': 'text/html; charset=utf-8',
   '.css': 'text/css; charset=utf-8',
   '.js': 'application/javascript; charset=utf-8',
+  '.map': 'application/json; charset=utf-8',
   '.json': 'application/json; charset=utf-8',
   '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.ico': 'image/x-icon',
+  '.woff2': 'font/woff2',
+  '.woff': 'font/woff',
   '.pdf': 'application/pdf',
   '.doc': 'application/msword',
   '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
@@ -764,159 +896,11 @@ let jobDbSyncing = false;
 function jobDb() {
   if (jobDbHandle) return jobDbHandle;
   mkdirSync(DATA_ROOT, { recursive: true });
-  const db = new DatabaseSync(JOB_DB_PATH);
+  const db = openJobDb(JOB_DB_PATH);
   db.exec('PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;');
-  ensureJobDbSchema(db);
+  ensureApplicationNotesSchema(db);
   jobDbHandle = db;
   return jobDbHandle;
-}
-
-function ensureJobDbSchema(db) {
-  db.exec(`
-    CREATE TABLE IF NOT EXISTS meta (
-      key TEXT PRIMARY KEY,
-      value TEXT NOT NULL
-    );
-
-    CREATE TABLE IF NOT EXISTS jobs (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      company TEXT NOT NULL DEFAULT '',
-      role TEXT NOT NULL DEFAULT '',
-      title TEXT NOT NULL DEFAULT '',
-      url TEXT NOT NULL DEFAULT '',
-      source TEXT NOT NULL DEFAULT '',
-      location TEXT NOT NULL DEFAULT '',
-      compensation TEXT NOT NULL DEFAULT '',
-      score REAL,
-      score_breakdown TEXT NOT NULL DEFAULT '',
-      jd_text TEXT NOT NULL DEFAULT '',
-      first_seen_at TEXT NOT NULL DEFAULT '',
-      last_seen_at TEXT NOT NULL DEFAULT '',
-      normalized_company TEXT NOT NULL DEFAULT '',
-      normalized_role TEXT NOT NULL DEFAULT '',
-      normalized_url TEXT NOT NULL DEFAULT '',
-      UNIQUE(normalized_company, normalized_role, normalized_url)
-    );
-
-    CREATE TABLE IF NOT EXISTS applications (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      job_id INTEGER,
-      company TEXT NOT NULL DEFAULT '',
-      role TEXT NOT NULL DEFAULT '',
-      status TEXT NOT NULL DEFAULT '',
-      section TEXT NOT NULL DEFAULT '',
-      date_found TEXT NOT NULL DEFAULT '',
-      date_submitted TEXT NOT NULL DEFAULT '',
-      date_rejected TEXT NOT NULL DEFAULT '',
-      follow_up_date TEXT NOT NULL DEFAULT '',
-      score REAL,
-      score_text TEXT NOT NULL DEFAULT '',
-      compensation TEXT NOT NULL DEFAULT '',
-      location TEXT NOT NULL DEFAULT '',
-      materials_path TEXT NOT NULL DEFAULT '',
-      source TEXT NOT NULL DEFAULT '',
-      notes TEXT NOT NULL DEFAULT '',
-      next_action TEXT NOT NULL DEFAULT '',
-      score_breakdown TEXT NOT NULL DEFAULT '',
-      score_date TEXT NOT NULL DEFAULT '',
-      updated_at TEXT NOT NULL DEFAULT '',
-      normalized_company TEXT NOT NULL DEFAULT '',
-      normalized_role TEXT NOT NULL DEFAULT '',
-      UNIQUE(normalized_company, normalized_role)
-    );
-
-    CREATE TABLE IF NOT EXISTS scan_decisions (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      key TEXT NOT NULL UNIQUE,
-      aliases_json TEXT NOT NULL DEFAULT '[]',
-      decision TEXT NOT NULL DEFAULT '',
-      title TEXT NOT NULL DEFAULT '',
-      company TEXT NOT NULL DEFAULT '',
-      role TEXT NOT NULL DEFAULT '',
-      url TEXT NOT NULL DEFAULT '',
-      source TEXT NOT NULL DEFAULT '',
-      report_file TEXT NOT NULL DEFAULT '',
-      reason TEXT NOT NULL DEFAULT '',
-      score REAL,
-      comp TEXT NOT NULL DEFAULT '',
-      location TEXT NOT NULL DEFAULT '',
-      decided_at TEXT NOT NULL DEFAULT '',
-      decided_by TEXT NOT NULL DEFAULT '',
-      synthetic INTEGER NOT NULL DEFAULT 0,
-      normalized_company TEXT NOT NULL DEFAULT '',
-      normalized_role TEXT NOT NULL DEFAULT '',
-      normalized_url TEXT NOT NULL DEFAULT '',
-      updated_at TEXT NOT NULL DEFAULT ''
-    );
-
-    CREATE TABLE IF NOT EXISTS application_events (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      application_id INTEGER,
-      event_type TEXT NOT NULL DEFAULT '',
-      event_at TEXT NOT NULL DEFAULT '',
-      notes TEXT NOT NULL DEFAULT '',
-      payload_json TEXT NOT NULL DEFAULT '{}',
-      created_at TEXT NOT NULL DEFAULT ''
-    );
-
-    CREATE TABLE IF NOT EXISTS interviews (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      application_id INTEGER,
-      company TEXT NOT NULL DEFAULT '',
-      role TEXT NOT NULL DEFAULT '',
-      round_type TEXT NOT NULL DEFAULT '',
-      interview_at TEXT NOT NULL DEFAULT '',
-      interviewers TEXT NOT NULL DEFAULT '',
-      prep_notes TEXT NOT NULL DEFAULT '',
-      outcome TEXT NOT NULL DEFAULT '',
-      created_at TEXT NOT NULL DEFAULT '',
-      updated_at TEXT NOT NULL DEFAULT ''
-    );
-
-    CREATE TABLE IF NOT EXISTS contacts (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      application_id INTEGER,
-      name TEXT NOT NULL DEFAULT '',
-      role TEXT NOT NULL DEFAULT '',
-      company TEXT NOT NULL DEFAULT '',
-      email TEXT NOT NULL DEFAULT '',
-      phone TEXT NOT NULL DEFAULT '',
-      linkedin_url TEXT NOT NULL DEFAULT '',
-      notes TEXT NOT NULL DEFAULT '',
-      created_at TEXT NOT NULL DEFAULT '',
-      updated_at TEXT NOT NULL DEFAULT ''
-    );
-
-    CREATE TABLE IF NOT EXISTS captures (
-      id TEXT PRIMARY KEY,
-      company TEXT NOT NULL DEFAULT '',
-      role TEXT NOT NULL DEFAULT '',
-      url TEXT NOT NULL DEFAULT '',
-      source TEXT NOT NULL DEFAULT '',
-      jd_text TEXT NOT NULL DEFAULT '',
-      notes TEXT NOT NULL DEFAULT '',
-      normalized_company TEXT NOT NULL DEFAULT '',
-      normalized_role TEXT NOT NULL DEFAULT '',
-      normalized_url TEXT NOT NULL DEFAULT '',
-      created_at TEXT NOT NULL DEFAULT '',
-      updated_at TEXT NOT NULL DEFAULT '',
-      deleted_at TEXT NOT NULL DEFAULT ''
-    );
-
-    CREATE INDEX IF NOT EXISTS idx_jobs_identity ON jobs(normalized_company, normalized_role, normalized_url);
-    CREATE INDEX IF NOT EXISTS idx_applications_status ON applications(status);
-    CREATE INDEX IF NOT EXISTS idx_applications_identity ON applications(normalized_company, normalized_role);
-    CREATE INDEX IF NOT EXISTS idx_scan_decisions_decision ON scan_decisions(decision);
-    CREATE INDEX IF NOT EXISTS idx_scan_decisions_identity ON scan_decisions(normalized_company, normalized_role, normalized_url);
-    CREATE INDEX IF NOT EXISTS idx_application_events_application ON application_events(application_id, event_at);
-    CREATE INDEX IF NOT EXISTS idx_interviews_application ON interviews(application_id, interview_at);
-    CREATE INDEX IF NOT EXISTS idx_contacts_application ON contacts(application_id);
-    CREATE UNIQUE INDEX IF NOT EXISTS idx_captures_identity ON captures(normalized_company, normalized_role, normalized_url);
-    CREATE INDEX IF NOT EXISTS idx_captures_active ON captures(deleted_at, updated_at);
-  `);
-  try { db.prepare('ALTER TABLE interviews ADD COLUMN company TEXT NOT NULL DEFAULT ""').run(); } catch {}
-  try { db.prepare('ALTER TABLE interviews ADD COLUMN role TEXT NOT NULL DEFAULT ""').run(); } catch {}
-  db.prepare('INSERT INTO meta(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value').run('schema_version', '3');
 }
 
 function dbText(value = '') {
@@ -1082,26 +1066,8 @@ function interviewCalendarIcs() {
   return lines.join('\r\n') + '\r\n';
 }
 
-function targetCompanySlug(value = '') {
-  return String(value || '')
-    .toLowerCase()
-    .replace(/&/g, ' and ')
-    .replace(/[^a-z0-9]+/g, '')
-    .trim();
-}
-
-function generatedTargetCompanyEntries(companies = []) {
-  const entries = [];
-  for (const company of companies.map(value => String(value || '').trim()).filter(Boolean)) {
-    const slug = targetCompanySlug(company);
-    if (!slug) continue;
-    entries.push(
-      { name: `${company} (Greenhouse)`, provider: 'greenhouse', careersUrl: `https://job-boards.greenhouse.io/${slug}` },
-      { name: `${company} (Lever)`, provider: 'lever', careersUrl: `https://jobs.lever.co/${slug}` },
-      { name: `${company} (Ashby)`, provider: 'ashby', careersUrl: `https://jobs.ashbyhq.com/${slug}` },
-    );
-  }
-  return entries;
+function currentTargetCompanies(current = config) {
+  return targetCompanyList(current.connections?.targetCompanies || []);
 }
 
 const INTAKE_STAGES = [
@@ -1498,7 +1464,9 @@ function writeOnboardingArtifacts(current = config) {
     name: `Custom RSS ${index + 1}`,
     url: String(url || '').trim(),
   })).filter(feed => feed.url);
-  const targetEntries = generatedTargetCompanyEntries(current.connections?.targetCompanies || []);
+  const targetEntries = generatedTargetCompanyEntries(currentTargetCompanies(current));
+  const adzunaSearch = adzunaSearchSettings(current);
+  const adzunaEntries = current.connections?.providers?.adzuna && adzunaConfigured() ? [adzunaSearch] : [];
   writeTextAtomic(portalsPath, [
     '# Suitor generated provider configuration',
     'providers:',
@@ -1510,6 +1478,15 @@ function writeOnboardingArtifacts(current = config) {
       `    careers_url: ${JSON.stringify(entry.careersUrl)}`,
       '    enabled: true',
     ]),
+    ...adzunaEntries.flatMap(entry => [
+      `  - name: ${JSON.stringify('Adzuna Market')}`,
+      '    scan_method: adzuna',
+      `    adzuna_what: ${JSON.stringify(entry.what)}`,
+      `    adzuna_where: ${JSON.stringify(entry.where)}`,
+      `    adzuna_country: ${JSON.stringify(entry.country)}`,
+      '    adzuna_results_per_page: 50',
+      '    enabled: true',
+    ]),
     'rss_feeds:',
     ...rssFeeds.flatMap(feed => [
       `  - name: ${JSON.stringify(feed.name)}`,
@@ -1517,7 +1494,7 @@ function writeOnboardingArtifacts(current = config) {
       '    enabled: true',
     ]),
     'target_companies:',
-    ...(current.connections?.targetCompanies || []).map(name => `  - ${JSON.stringify(name)}`),
+    ...targetCompanyNames(current.connections?.targetCompanies || []).map(name => `  - ${JSON.stringify(name)}`),
     'company_exclusions:',
     ...splitIntakeList(profile.dealbreakers.summary).map(name => `  - ${JSON.stringify(name)}`),
     'exclude_keywords:',
@@ -1534,6 +1511,9 @@ function mergeConnectionBlock(current = {}, incoming = {}) {
     if (incoming[key] && typeof incoming[key] === 'object' && !Array.isArray(incoming[key])) {
       next[key] = { ...(current[key] || {}), ...incoming[key] };
     }
+  }
+  if (Array.isArray(next.targetCompanies)) {
+    next.targetCompanies = targetCompanyList(next.targetCompanies);
   }
   return next;
 }
@@ -1554,17 +1534,27 @@ function connectionStatus() {
       enabled: Boolean(config.connections?.linkedin?.enabled),
       status: existsSync(BROWSER_PROFILE_DIR) ? 'connected' : 'not_set_up',
       dataStored: 'Local Playwright browser profile only; no credentials are stored by Suitor.',
+      searchQuery: String(config.connections?.linkedin?.searchQuery || ''),
     },
     providers: Object.entries(providers).map(([name, enabled]) => ({ name, enabled: Boolean(enabled) })),
     adzuna: {
       enabled: Boolean(providers.adzuna),
-      status: process.env.ADZUNA_APP_ID && process.env.ADZUNA_APP_KEY ? 'connected' : 'not_set_up',
+      status: adzunaConfigured() ? 'connected' : 'not_set_up',
+      fromEnvironment: adzunaFromEnvironment(),
+      search: adzunaSearchSettings(),
+    },
+    cursor: {
+      configured: cursorConfigured(),
+      fromEnvironment: cursorFromEnvironment(),
+      hint: cursorKeyHint(),
     },
     customRss: { count: (config.connections?.rssFeeds || []).length },
     targetCompanies: {
-      count: (config.connections?.targetCompanies || []).length,
-      generatedBoards: generatedTargetCompanyEntries(config.connections?.targetCompanies || []),
+      count: currentTargetCompanies().length,
+      withBoards: currentTargetCompanies().filter(item => item.boards.length).length,
+      generatedBoards: generatedTargetCompanyEntries(currentTargetCompanies()),
     },
+    linkedinSearchQuery: String(config.connections?.linkedin?.searchQuery || ''),
     email: {
       enabled: Boolean(config.connections?.email?.enabled),
       status: existsSync(EMAIL_IMPORT_LOG) ? 'local_imports' : 'not_set_up',
@@ -1821,12 +1811,19 @@ function importEmailUpdate(payload = {}) {
   return { parsed, trackerResult: null };
 }
 
-function dbApplicationToCard(row = {}) {
+function dbApplicationToCard(row = {}, noteTally = { notes: 0, timeline: 0 }) {
   const known = knownRoleMeta(row.company || '', row.role || '');
   const dateText = row.date_submitted || row.date_rejected || row.date_found || row.score_date || '';
   return {
     title: row.role ? `${row.company} - ${row.role}` : row.company,
+    company: row.company || '',
+    role: row.role || '',
     section: row.section || applicationSectionForStatus(row.status),
+    status: row.status || row.section || '',
+    compensation: row.compensation || known.comp || '',
+    location: row.location || known.location || '',
+    nextAction: row.next_action || row.notes || '',
+    url: known.url || '',
     fields: {
       Status: row.status || row.section || '',
       'Date submitted': dateText,
@@ -1839,6 +1836,8 @@ function dbApplicationToCard(row = {}) {
     score: dbScore(row.score),
     scoreBreakdown: row.score_breakdown || row.notes || '',
     scoreDate: row.score_date || dateText,
+    noteCount: Number(noteTally.notes || 0),
+    timelineCount: Number(noteTally.timeline || 0),
   };
 }
 
@@ -1858,7 +1857,9 @@ function dbTrackerCards() {
       company COLLATE NOCASE,
       role COLLATE NOCASE
   `).all();
-  return rows.map(dbApplicationToCard);
+  let counts = new Map();
+  try { counts = applicationNoteCounts(jobDb()); } catch {}
+  return rows.map(row => dbApplicationToCard(row, counts.get(identityKeyFor(row.company, row.role)) || { notes: 0, timeline: 0 }));
 }
 
 function importTrackerIntoDb(db = jobDb()) {
@@ -2969,15 +2970,112 @@ function scanDecisionSource(item = {}) {
     || (item.synthetic ? 'tracker' : 'unknown');
 }
 
+const PLACEHOLDER_IMPORT_SOURCES = /^(?:generated[- ]materials|email(?: import)?|tracker(?: import)?|manual[- ]capture|unknown)$/i;
+
+function resolveCardDiscoverySource(company, role) {
+  const normCompany = dbIdentity(company);
+  const normRole = dbIdentity(role);
+  if (!normCompany && !normRole) return '';
+  try {
+    const decision = jobDb().prepare(`
+      SELECT source, url FROM scan_decisions
+      WHERE normalized_company = ? AND normalized_role = ? AND source <> ''
+      ORDER BY updated_at DESC, id DESC LIMIT 1
+    `).get(normCompany, normRole);
+    if (decision?.source && !PLACEHOLDER_IMPORT_SOURCES.test(decision.source)) {
+      return sourceLabelFromText(decision.source) || decision.source;
+    }
+    const jobRow = jobDb().prepare(`
+      SELECT source, url FROM jobs
+      WHERE normalized_company = ? AND normalized_role = ? AND source <> ''
+      ORDER BY last_seen_at DESC, id DESC LIMIT 1
+    `).get(normCompany, normRole);
+    if (jobRow?.source && !PLACEHOLDER_IMPORT_SOURCES.test(jobRow.source)) {
+      return sourceLabelFromText(jobRow.source) || jobRow.source;
+    }
+  } catch {}
+  return '';
+}
+
 function trackerCardSource(card = {}) {
   const fields = card.fields || {};
   const explicitSource = dbText(fields.Source);
+  const { company, role } = learningCompanyRole(card);
+  if (explicitSource && !PLACEHOLDER_IMPORT_SOURCES.test(explicitSource)) {
+    return sourceLabelFromText(explicitSource) || explicitSource;
+  }
+  const resolved = resolveCardDiscoverySource(company, role);
+  if (resolved) return resolved;
   return sourceLabelFromText(explicitSource)
-    || explicitSource
     || sourceLabelFromText(fields.Notes)
     || sourceLabelFromText(fields['Next action'])
     || sourceLabelFromText(card.title)
-    || 'unknown';
+    || (explicitSource && !/^unknown$/i.test(explicitSource) ? explicitSource : 'unknown');
+}
+
+function buildCohortConversion(trackerCards = []) {
+  const nowMs = Date.now();
+  const staleThresholdMs = 21 * 24 * 60 * 60 * 1000;
+  const bySource = new Map();
+  let recentOpenTotal = 0;
+  let staleNoResponseTotal = 0;
+  let interviewOrOfferTotal = 0;
+
+  for (const card of trackerCards) {
+    const status = learningCardStatus(card);
+    if (!['submitted', 'interviewing', 'accepted_or_offer', 'rejected'].includes(status)) continue;
+    const source = trackerCardSource(card);
+    if (!source || PLACEHOLDER_IMPORT_SOURCES.test(source)) continue;
+    const submittedRaw = String(card.fields?.['Date submitted'] || card.scoreDate || '').trim();
+    const submittedMs = Date.parse(submittedRaw);
+    const isStaleOpen = status === 'submitted' && Number.isFinite(submittedMs) && (nowMs - submittedMs) >= staleThresholdMs;
+    const isRecentOpen = status === 'submitted' && !isStaleOpen;
+    const isPositiveOutcome = status === 'interviewing' || status === 'accepted_or_offer';
+
+    if (isStaleOpen) staleNoResponseTotal += 1;
+    if (isRecentOpen) recentOpenTotal += 1;
+    if (isPositiveOutcome) interviewOrOfferTotal += 1;
+
+    const bucket = bySource.get(source) || {
+      source,
+      totalSubmitted: 0,
+      recentOpen: 0,
+      staleNoResponse: 0,
+      rejected: 0,
+      interviewsOrOffers: 0,
+      matureAttempts: 0,
+      responseRate: 0,
+      silentRate: 0,
+    };
+    bucket.totalSubmitted += 1;
+    if (isRecentOpen) bucket.recentOpen += 1;
+    if (isStaleOpen) bucket.staleNoResponse += 1;
+    if (status === 'rejected') bucket.rejected += 1;
+    if (isPositiveOutcome) bucket.interviewsOrOffers += 1;
+    bySource.set(source, bucket);
+  }
+
+  const cautions = [];
+  const sources = [...bySource.values()].map(item => {
+    item.matureAttempts = item.staleNoResponse + item.rejected + item.interviewsOrOffers;
+    if (item.matureAttempts > 0) {
+      item.responseRate = Math.round(((item.interviewsOrOffers + item.rejected) / item.matureAttempts) * 100);
+      item.silentRate = Math.round((item.staleNoResponse / item.matureAttempts) * 100);
+    }
+    if (item.staleNoResponse >= 5 && item.interviewsOrOffers === 0) {
+      cautions.push(`Watch silent conversion on ${item.source}: ${item.staleNoResponse} matured application(s) (21+ days) without an interview response.`);
+    }
+    return item;
+  }).sort((a, b) => b.interviewsOrOffers - a.interviewsOrOffers || b.totalSubmitted - a.totalSubmitted);
+
+  return {
+    staleWindowDays: 21,
+    recentOpen: recentOpenTotal,
+    staleNoResponse: staleNoResponseTotal,
+    interviewsOrOffers: interviewOrOfferTotal,
+    bySource: sources,
+    cautions,
+  };
 }
 
 function sourceDecisionSummary(decisions = []) {
@@ -3070,9 +3168,12 @@ function buildLearningSummary() {
       },
     },
     sourceHistory: sourceHistorySummary(),
+    cohortConversion: buildCohortConversion(trackerCards),
+    sourceAudit: readCachedSourceAudit(DATA_ROOT),
     guidance: [
       'Use live submitted/interviewing/application history as positive preference evidence, not as a hard rule.',
       'Use user-passed, rejected, submitted, and applied scan decisions as suppressive memory so stale cards do not resurface.',
+      'Matured silence (21+ days unanswered) informs conversion learning only; it never marks an application rejected or closed.',
       'Use source history for quality review and debugging. Do not automatically upweight a source without human review.',
       'Keep assessments as soft-fit context only.',
     ],
@@ -3085,37 +3186,66 @@ function learningSummary() {
   return summary;
 }
 
+function recoverSavedJdMeta(company, role) {
+  if (!company && !role) return { comp: '', location: '' };
+  const appsDir = resolve(PROFILE_ROOT, 'Applications');
+  if (!existsSync(appsDir)) return { comp: '', location: '' };
+  const wantCompany = dbIdentity(company);
+  const wantRole = dbIdentity(role);
+  try {
+    for (const entry of readdirSync(appsDir, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue;
+      const folderNorm = dbIdentity(entry.name);
+      if (wantCompany && !folderNorm.includes(wantCompany)) continue;
+      if (wantRole && !folderNorm.includes(wantRole)) continue;
+      const folderPath = join(appsDir, entry.name);
+      for (const file of readdirSync(folderPath)) {
+        if (!/\bjd\b|job[-_ ]description/i.test(file) || !/\.(?:md|txt)$/i.test(file)) continue;
+        const text = readFileSync(join(folderPath, file), 'utf-8').slice(0, 16000);
+        return {
+          comp: displayCompFromTextV2(text),
+          location: displayLocationFromText(text),
+        };
+      }
+    }
+  } catch {}
+  return { comp: '', location: '' };
+}
+
 function knownRoleMeta(company, role) {
   const normalizedCompany = dbIdentity(company);
   const normalizedRole = dbIdentity(role);
   let dynamic = {};
   try {
     const exactJob = jobDb().prepare(`
-      SELECT compensation AS comp, location
+      SELECT compensation AS comp, location, url
       FROM jobs
       WHERE normalized_company = ? AND normalized_role = ?
-        AND (compensation <> '' OR location <> '')
+        AND (compensation <> '' OR location <> '' OR url <> '')
       ORDER BY last_seen_at DESC, id DESC
       LIMIT 1
     `).get(normalizedCompany, normalizedRole);
     const exactDecision = jobDb().prepare(`
-      SELECT comp, location
+      SELECT comp, location, url
       FROM scan_decisions
       WHERE normalized_company = ? AND normalized_role = ?
-        AND (comp <> '' OR location <> '')
+        AND (comp <> '' OR location <> '' OR url <> '')
       ORDER BY COALESCE(NULLIF(decided_at, ''), updated_at) DESC, id DESC
       LIMIT 1
     `).get(normalizedCompany, normalizedRole);
     dynamic = {
       comp: exactJob?.comp || exactDecision?.comp || '',
       location: exactJob?.location || exactDecision?.location || '',
+      url: exactJob?.url || exactDecision?.url || '',
     };
   } catch {
     dynamic = {};
   }
+  const jdFallback = (!dynamic.comp || !dynamic.location) ? recoverSavedJdMeta(company, role) : { comp: '', location: '' };
   return {
-    comp: dynamic.comp || '',
-    location: dynamic.location || '',
+    comp: dynamic.comp || jdFallback.comp || '',
+    location: dynamic.location || jdFallback.location || '',
+    url: dynamic.url || '',
   };
 }
 
@@ -3292,7 +3422,11 @@ function writeBrowserStatusPatch(patch, logLine = '') {
 }
 
 function browserProfileProcessIds() {
-  if (process.platform !== 'win32') return [];
+  if (process.platform !== 'win32') {
+    const result = spawnSync('ps', ['-axo', 'pid=,command='], { encoding: 'utf-8' });
+    if (result.error) return [];
+    return posixBrowserProfileProcessIds(result.stdout, BROWSER_PROFILE_DIR, process.pid);
+  }
   const escapedProfile = BROWSER_PROFILE_DIR.replace(/'/g, "''").toLowerCase();
   const script = [
     `$needle = '${escapedProfile}'`,
@@ -3312,18 +3446,19 @@ function browserProfileProcessIds() {
 }
 
 function releaseBrowserProfileProcesses() {
-  if (process.platform !== 'win32') return [];
   const pids = browserProfileProcessIds();
   for (const pid of pids) {
     try {
       process.kill(pid, 'SIGTERM');
     } catch {}
-    try {
-      spawnSync('taskkill.exe', ['/PID', String(pid), '/T', '/F'], {
-        encoding: 'utf-8',
-        windowsHide: true,
-      });
-    } catch {}
+    if (process.platform === 'win32') {
+      try {
+        spawnSync('taskkill.exe', ['/PID', String(pid), '/T', '/F'], {
+          encoding: 'utf-8',
+          windowsHide: true,
+        });
+      } catch {}
+    }
   }
   return pids;
 }
@@ -3486,7 +3621,17 @@ function buildAgentPrompt({ message, view = {}, attachments = [] }) {
     masterState.canonical?.textPath || masterState.canonical?.path,
     masterState.pending?.textPath || masterState.pending?.path,
   ].filter(file => file && existsSync(file));
-  const attachmentLines = attachments.map(a => {
+  const safeAttachments = (Array.isArray(attachments) ? attachments : []).map(a => {
+    const safePath = resolveSafeUploadAttachmentPath(a?.path, UPLOAD_ROOT);
+    const safeTextPath = a?.textPath ? resolveSafeUploadAttachmentPath(a.textPath, UPLOAD_ROOT) : '';
+    if ((a?.path && !safePath) || (a?.textPath && !safeTextPath)) {
+      const err = new Error('Chat attachments must reference files uploaded into Suitor.');
+      err.statusCode = 400;
+      throw err;
+    }
+    return { ...a, path: safePath, textPath: safeTextPath };
+  });
+  const attachmentLines = safeAttachments.map(a => {
     const isImage = a.kind === 'image' || String(a.mime || '').startsWith('image/');
     return `- ${a.name}: ${a.path}${isImage ? ' (image/screenshot)' : ''}${a.textPath ? ` (extracted text: ${a.textPath})` : ''}`;
   }).join('\n') || '- none';
@@ -3586,6 +3731,12 @@ ${recentHistory}
 
 Attached/uploaded files:
 ${attachmentLines}
+${String(config.llm?.provider || '').toLowerCase() === 'cursor' ? `\n${formatCursorContextMarkdown(collectCursorContext({
+    profilePaths: [docs.profile],
+    trackerPath: TRACKER_PATH,
+    attachments: safeAttachments,
+    uploadsRoot: UPLOAD_ROOT,
+  }))}` : ''}
 
 User request:
 ${message}`;
@@ -3634,7 +3785,7 @@ function displayLocationFromText(text = '') {
   const locationType = raw.match(/\bLocation Type\s*:?\s*\n\s*([^\n]+)/i)?.[1]?.trim();
   const combined = [labeled, locationType].filter(Boolean).join(' / ');
   if (combined) return combined.replace(/\s+/g, ' ').slice(0, 140);
-  const explicit = raw.match(/\b(San Francisco|US - San Francisco|Redwood City|Santa Monica|Los Angeles|Palo Alto|San Diego|Atlanta|Alpharetta|Remote(?:\s*-\s*US)?|United States)(?:,\s*(?:CA|California|GA|Georgia|USA|United States))?(?:[^\n.]{0,50}\b(?:Hybrid|On-site|Onsite|Remote)\b)?/i)?.[0];
+  const explicit = raw.match(/\b(Remote(?:\s*-\s*(?:US|USA|United States|Global|North America))?|Hybrid(?:\s*-\s*[A-Z][A-Za-z .]+)?|United States|Canada|United Kingdom|[A-Z][a-z]+(?:\s+[A-Z][a-z]+){0,2},\s*[A-Z]{2})(?:[^\n.]{0,40}\b(?:Hybrid|On-site|Onsite|Remote)\b)?/i)?.[0];
   return explicit ? explicit.replace(/\s+/g, ' ').slice(0, 140) : '';
 }
 
@@ -4062,6 +4213,222 @@ function streamSimpleAssistant(userMessage, assistantMessage, res) {
   res.end();
 }
 
+const BOARD_ROW_LIMIT = 3000;
+
+function loadBoardRows(db) {
+  const rows = db.prepare(`
+    SELECT company, role, title, url, source, location, compensation, score,
+           score_breakdown, report_file, recommended_action, apply_type,
+           verification, first_seen_at, last_seen_at, scored_at
+    FROM jobs
+    ORDER BY (score IS NULL), score DESC, scored_at DESC
+    LIMIT ?
+  `).all(BOARD_ROW_LIMIT);
+  const totalRows = Number(db.prepare('SELECT COUNT(*) AS total FROM jobs').get()?.total || 0);
+  const byRole = new Map();
+  for (const row of rows) {
+    const identity = identityKeyFor(row.company, row.role);
+    const key = identity === '::' ? (dbUrlIdentity(row.url) || `row-${row.url}`) : identity;
+    const existing = byRole.get(key);
+    if (!existing) { byRole.set(key, { ...row, timesSeen: 1 }); continue; }
+    existing.timesSeen += 1;
+    const best = existing.score == null ? -1 : Number(existing.score);
+    const next = row.score == null ? -1 : Number(row.score);
+    if (next > best) byRole.set(key, { ...row, timesSeen: existing.timesSeen });
+  }
+  return { rows: [...byRole.values()], fetchedRows: rows.length, totalRows, rowLimit: BOARD_ROW_LIMIT };
+}
+
+const JD_JOB_CONCURRENCY = 2;
+const jdJobs = new Map();
+const jdJobQueue = [];
+const jdChildren = new Set();
+let jdJobsRunning = 0;
+const JD_SCORING_SCRIPT = resolve(APP_ROOT, 'scripts', 'verified_scan.mjs');
+
+function jdJobSummary(job) {
+  return {
+    identity: job.identity,
+    company: job.company,
+    role: job.role,
+    url: job.url,
+    status: job.status,
+    error: job.error || '',
+    queuedAt: job.queuedAt,
+    startedAt: job.startedAt || '',
+    finishedAt: job.finishedAt || '',
+  };
+}
+
+function saveJdJobOrThrow(job) {
+  persistJdJob(jobDb(), job);
+}
+
+function saveJdJobBestEffort(job) {
+  try {
+    persistJdJob(jobDb(), job);
+  } catch (err) {
+    console.error(`Could not persist JD job ${job.identity}: ${err.message || err}`);
+  }
+}
+
+function forgetJdJob(identity) {
+  jdJobs.delete(identity);
+  try { deleteJdJob(jobDb(), identity); } catch {}
+}
+
+function jdJobErrorMessage(output, code) {
+  const lines = String(output || '').split(/\r?\n/).map(line => line.trim()).filter(Boolean);
+  const ignore = /^(?:node\.js\s+v?\d|usage:|v\d+\.\d+\.\d+$)/i;
+  const useful = lines.filter(line => !ignore.test(line));
+  const last = (useful.length ? useful : lines).slice(-4).join(' ').slice(0, 400);
+  return last || `Scoring failed (exit code ${code}).`;
+}
+
+function pumpJdJobQueue() {
+  while (jdJobsRunning < JD_JOB_CONCURRENCY && jdJobQueue.length) {
+    const identity = jdJobQueue.shift();
+    const job = jdJobs.get(identity);
+    if (!job || job.status !== 'queued') continue;
+    startJdJob(job);
+  }
+}
+
+function startJdJob(job) {
+  job.status = 'running';
+  job.startedAt = new Date().toISOString();
+  job.error = '';
+  job.processToken = randomBytes(12).toString('hex');
+  jdJobsRunning += 1;
+  const scriptPath = process.env.SUITOR_JD_SCORING_SCRIPT ? resolve(process.env.SUITOR_JD_SCORING_SCRIPT) : JD_SCORING_SCRIPT;
+  const args = [scriptPath, '--jd-file', job.jdPath, '--process-token', job.processToken];
+  if (job.company) args.push('--company', job.company);
+  if (job.role) args.push('--role', job.role);
+  if (job.url) args.push('--url', job.url.slice(0, 500));
+  let output = '';
+  const appendOutput = chunk => {
+    output = `${output}${chunk.toString()}`.slice(-12000);
+  };
+  const finish = code => {
+    jdJobsRunning -= 1;
+    job.pid = 0;
+    job.processToken = '';
+    job.child = null;
+    job.finishedAt = new Date().toISOString();
+    if (code === 0) {
+      try { rmSync(job.jdPath, { force: true }); } catch {}
+      forgetJdJob(job.identity);
+    } else {
+      job.status = 'error';
+      job.error = jdJobErrorMessage(output, code);
+      saveJdJobBestEffort(job);
+    }
+    pumpJdJobQueue();
+  };
+  const scoringEnv = childEnvForCursorScan(localClaudeEnv(), {
+    provider: String(config.llm?.provider || ''),
+    cursorKey: cursorApiKey(),
+  });
+  let child;
+  try {
+    child = spawn(process.execPath, args, { cwd: APP_ROOT, shell: false, env: scoringEnv, stdio: ['ignore', 'pipe', 'pipe'] });
+  } catch (err) {
+    jdJobsRunning -= 1;
+    job.status = 'error';
+    job.error = `Could not start scoring: ${err.message || err}`;
+    job.finishedAt = new Date().toISOString();
+    job.pid = 0;
+    job.processToken = '';
+    saveJdJobBestEffort(job);
+    pumpJdJobQueue();
+    return;
+  }
+  job.pid = child.pid || 0;
+  job.child = child;
+  jdChildren.add(child);
+  saveJdJobBestEffort(job);
+  child.stdout.on('data', appendOutput);
+  child.stderr.on('data', appendOutput);
+  child.on('error', err => { output += `\n${err.message || err}`; });
+  child.on('close', code => {
+    jdChildren.delete(child);
+    finish(code);
+  });
+}
+
+function killJdChildren() {
+  for (const child of [...jdChildren]) {
+    try { child.kill('SIGTERM'); } catch {}
+    jdChildren.delete(child);
+  }
+}
+
+function persistLiveJdJobs(runningAs = 'queued') {
+  for (const job of jdJobs.values()) {
+    if (job.status === 'running') {
+      job.status = runningAs;
+      job.startedAt = '';
+      job.pid = 0;
+      job.processToken = '';
+      job.child = null;
+    }
+    if (job.status === 'queued' || job.status === 'error') saveJdJobBestEffort(job);
+  }
+}
+
+function shutdownJdQueue() {
+  killJdChildren();
+  persistLiveJdJobs('queued');
+}
+
+function recoverJdQueue() {
+  let rows = [];
+  try { rows = listJdJobs(jobDb()); } catch (err) {
+    console.error(`Could not recover JD queue: ${err.message || err}`);
+    return;
+  }
+  const referenced = new Set();
+  for (const row of rows) {
+    const jdPath = String(row.jd_path || '');
+    if (jdPath) referenced.add(resolve(jdPath));
+    if (row.pid && row.process_token) {
+      stopOwnedScoringProcess(row.pid, row.process_token);
+    }
+    if (!jdPath || !existsSync(jdPath)) {
+      try { deleteJdJob(jobDb(), row.identity); } catch {}
+      continue;
+    }
+    restrictPrivateFile(jdPath);
+    const job = {
+      identity: row.identity,
+      company: row.company || '',
+      role: row.role || '',
+      url: row.url || '',
+      jdPath,
+      status: row.status === 'error' ? 'error' : 'queued',
+      error: row.status === 'error' ? (row.error || '') : '',
+      queuedAt: row.queued_at || new Date().toISOString(),
+      startedAt: '',
+      finishedAt: row.status === 'error' ? (row.finished_at || '') : '',
+      pid: 0,
+      processToken: '',
+    };
+    jdJobs.set(job.identity, job);
+    if (job.status === 'queued') jdJobQueue.push(job.identity);
+    saveJdJobBestEffort(job);
+  }
+  try {
+    for (const name of readdirSync(DATA_ROOT)) {
+      if (!name.startsWith('pasted-jd-')) continue;
+      const full = resolve(DATA_ROOT, name);
+      if (!referenced.has(full)) {
+        try { rmSync(full, { force: true }); } catch {}
+      }
+    }
+  } catch {}
+  pumpJdJobQueue();
+}
+
 async function handleApi(req, res, pathname) {
   if (!requireSameOriginForMutation(req, res)) return;
 
@@ -4092,6 +4459,7 @@ async function handleApi(req, res, pathname) {
     await ensureMasterResumeTextFiles();
     const tracker = existsSync(TRACKER_PATH) ? readFileSync(TRACKER_PATH, 'utf-8') : '';
     return send(res, 200, {
+      appName: 'Suitor',
       candidate: CANDIDATE_NAME,
       candidateFirst: CANDIDATE_FIRST,
       candidateInitials: CANDIDATE_INITIALS,
@@ -4106,6 +4474,12 @@ async function handleApi(req, res, pathname) {
       sourceRoot: PROFILE_ROOT,
       urls: getLanUrls(),
       sessionId,
+      llm: {
+        provider: config.llm?.provider || 'openai',
+        model: config.llm?.model || '',
+        cursorModel: config.llm?.cursorModel || '',
+        permissionMode: config.llm?.permissionMode || CLAUDE_PERMISSION_MODE,
+      },
       claudePermissionMode: config.llm?.permissionMode || CLAUDE_PERMISSION_MODE,
       trackerSummary: parseTrackerSummary(tracker),
       trackerCards: enrichCardsWithScores(dbTrackerCards()),
@@ -4127,12 +4501,54 @@ async function handleApi(req, res, pathname) {
 
   if (pathname === '/api/env-check' && req.method === 'GET') {
     return send(res, 200, {
-      node: { version: process.version, ok: Number(process.versions.node.split('.')[0]) >= 22 },
+      node: { version: process.version, ok: nodeVersionAtLeast(process.versions.node, '22.13.0') },
       codex: detectCli('codex'),
       claude: detectCli('claude'),
+      cursor: {
+        configured: cursorConfigured(),
+        fromEnvironment: cursorFromEnvironment(),
+        hint: cursorKeyHint(),
+      },
       configPath: config.configPath,
       profileRoot: PROFILE_ROOT,
       runtimeRoot: DATA_ROOT,
+    });
+  }
+
+  if (pathname === '/api/cursor' && req.method === 'GET') {
+    return send(res, 200, {
+      ok: true,
+      configured: cursorConfigured(),
+      fromEnvironment: cursorFromEnvironment(),
+      hint: cursorKeyHint(),
+    });
+  }
+
+  if (pathname === '/api/cursor' && req.method === 'POST') {
+    const body = JSON.parse(await readBody(req) || '{}');
+    if (body.apiKey !== undefined && (typeof body.apiKey !== 'string' || body.apiKey.length > 400)) {
+      return send(res, 400, { error: 'apiKey must be a string of at most 400 characters.' });
+    }
+    const secrets = providerSecrets();
+    const current = secrets.cursor || {};
+    const apiKey = String(body.apiKey || '').trim() || String(current.apiKey || '').trim();
+    if (body.clear === true) {
+      delete secrets.cursor;
+    } else if (apiKey) {
+      secrets.cursor = { apiKey };
+    } else {
+      delete secrets.cursor;
+    }
+    try {
+      saveProviderSecrets(secrets);
+    } catch (err) {
+      return send(res, err.statusCode || 500, { error: err.message });
+    }
+    return send(res, 200, {
+      ok: true,
+      configured: cursorConfigured(),
+      fromEnvironment: cursorFromEnvironment(),
+      hint: cursorKeyHint(),
     });
   }
 
@@ -4182,10 +4598,28 @@ async function handleApi(req, res, pathname) {
 
   if (pathname === '/api/onboarding' && req.method === 'POST') {
     const body = JSON.parse(await readBody(req) || '{}');
+    let sanitizedLlm;
+    try {
+      sanitizedLlm = sanitizeWebLlmPatch(config.llm || {}, body.llm || {});
+    } catch (err) {
+      return send(res, 400, { error: err.message });
+    }
+    // Allowlist top-level editable config fields so HTTP callers cannot overwrite
+    // runtimeRoot, profileRoot, host, port, or binary paths via /api/onboarding.
     const next = {
       ...config,
-      ...body,
-      llm: { ...(config.llm || {}), ...(body.llm || {}) },
+      ...(typeof body.candidateName === 'string' && body.candidateName.trim() ? {
+        candidateName: body.candidateName.trim().slice(0, 120),
+        candidateFirst: body.candidateName.trim().split(/\s+/)[0].slice(0, 60),
+      } : {}),
+      ...(typeof body.assistantName === 'string' && body.assistantName.trim() ? {
+        assistantName: body.assistantName.trim().slice(0, 80),
+      } : {}),
+      ...(typeof body.lockedTarget === 'string' ? { lockedTarget: body.lockedTarget.slice(0, 300) } : {}),
+      ...(typeof body.compSummary === 'string' ? { compSummary: body.compSummary.slice(0, 300) } : {}),
+      ...(typeof body.compDetail === 'string' ? { compDetail: body.compDetail.slice(0, 600) } : {}),
+      ...(typeof body.locationSummary === 'string' ? { locationSummary: body.locationSummary.slice(0, 300) } : {}),
+      llm: sanitizedLlm,
       intake: { ...(config.intake || {}), ...(body.intake || {}) },
       connections: mergeConnectionBlock(config.connections || {}, body.connections || {}),
     };
@@ -4762,10 +5196,12 @@ async function handleApi(req, res, pathname) {
 
   if (pathname === '/api/browser/linkedin-search' && req.method === 'POST') {
     const body = JSON.parse(await readBody(req) || '{}');
-    const query = String(body.query || '').trim();
-    const limit = Math.max(1, Math.min(Number(body.limit || 10), 25));
+    const query = String(body.query || config.connections?.linkedin?.searchQuery || '').trim();
+    const limit = Math.max(1, Math.min(Number(body.limit || 6), 25));
     const args = ['linkedin-search', '--limit', String(limit)];
     if (query) args.push('--query', query);
+    const companies = linkedInFallbackCompanies(config.connections?.targetCompanies || []);
+    if (companies.length) args.push('--companies', companies.join('; '));
     const activePids = browserProfileProcessIds();
     if (activePids.length) {
       const message = browserProfileBusyMessage(activePids.length);
@@ -4791,6 +5227,34 @@ async function handleApi(req, res, pathname) {
     return streamBrowserProcess(['diagnose-linkedin'], res, `Checking LinkedIn browser session for ${CANDIDATE_FIRST}. Suitor will update Browser Activity with login/checkpoint status.`);
   }
 
+  if (pathname === '/api/browser/open-google' && req.method === 'POST') {
+    const activePids = browserProfileProcessIds();
+    if (activePids.length) {
+      const message = browserProfileBusyMessage(activePids.length);
+      const browser = writeBrowserStatusPatch({ state: 'needs_close' }, message);
+      return send(res, 200, { ok: false, browser, message });
+    }
+    const browser = writeBrowserStatusPatch(
+      { activeSource: 'google', sourceLabel: 'Google Careers', state: 'launching', currentUrl: 'https://www.google.com/about/careers/applications/jobs/results/' },
+      'Opening Google Careers browser session.',
+    );
+    startBrowserProcess(['open-google']);
+    return send(res, 200, { ok: true, browser, message: 'Opening Google Careers browser session.' });
+  }
+
+  if (pathname === '/api/browser/check-google' && req.method === 'POST') {
+    return streamBrowserProcess(['diagnose-google'], res, `Checking Google Careers accessibility for ${CANDIDATE_FIRST}.`);
+  }
+
+  if (pathname === '/api/browser/google-search' && req.method === 'POST') {
+    const body = JSON.parse(await readBody(req) || '{}');
+    const query = String(body.query || '').trim();
+    const limit = Math.max(1, Math.min(Number(body.limit || 10), 25));
+    const args = ['google-search', '--limit', String(limit)];
+    if (query) args.push('--query', query);
+    return streamBrowserProcess(args, res, `Running Google Careers browser search for ${CANDIDATE_FIRST}.`);
+  }
+
   if (pathname === '/api/browser/cancel' && req.method === 'POST') {
     writeTextAtomic(BROWSER_CANCEL_PATH, new Date().toISOString());
     const releasedPids = releaseBrowserProfileProcesses();
@@ -4803,6 +5267,414 @@ async function handleApi(req, res, pathname) {
 
   if (pathname === '/api/scan-state' && req.method === 'GET') {
     return send(res, 200, readScanState());
+  }
+
+  if (pathname === '/api/scan-view' && req.method === 'GET') {
+    const report = latestScanReport();
+    const markdown = report && existsSync(report.path) ? readFileSync(report.path, 'utf-8') : '';
+    const updatedAt = report && existsSync(report.path) ? statSync(report.path).mtime.toISOString() : '';
+    const state = readScanState();
+    const trackerSuppressions = dbTrackerCards().map(card => ({
+      decision: card.status || card.fields?.Status || 'submitted',
+      company: card.company || '',
+      role: card.role || '',
+      title: card.title || '',
+      url: card.url || '',
+      score: card.score ?? null,
+      reason: `Tracked in Applications as ${card.status || card.fields?.Status || 'active'}.`,
+    }));
+    const payload = buildScanView({
+      markdown,
+      reportFile: report?.name || '',
+      reportDate: report?.date || '',
+      updatedAt,
+      decisions: [...(state.decisions || []), ...trackerSuppressions],
+      shortlistFloor: configuredShortlistFloor(),
+    });
+    return send(res, 200, payload);
+  }
+
+  if (pathname === '/api/source-tuning/audit' && req.method === 'GET') {
+    return send(res, 200, { audit: readCachedSourceAudit(DATA_ROOT) });
+  }
+
+  if (pathname === '/api/source-tuning/audit' && req.method === 'POST') {
+    const body = JSON.parse(await readBody(req) || '{}');
+    try {
+      const audit = runSourceAudit({
+        profileRoot: PROFILE_ROOT,
+        runtimeRoot: DATA_ROOT,
+        portalsPath: resolve(PROFILE_ROOT, 'portals.yml'),
+        includeWebsearch: Boolean(body.includeWebsearch),
+        noWrite: Boolean(body.noWrite),
+        extraEnv: childEnvForAdzunaScan(),
+      });
+      return send(res, 200, { ok: true, audit });
+    } catch (err) {
+      return send(res, 500, { error: err.message });
+    }
+  }
+
+  if (pathname === '/api/adzuna' && req.method === 'GET') {
+    const { appId } = adzunaKeys();
+    return send(res, 200, {
+      ok: true,
+      enabled: Boolean(config.connections?.providers?.adzuna),
+      configured: adzunaConfigured(),
+      fromEnvironment: adzunaFromEnvironment(),
+      appIdHint: appId ? `${appId.slice(0, 4)}…` : '',
+      search: adzunaSearchSettings(),
+    });
+  }
+
+  if (pathname === '/api/adzuna' && req.method === 'POST') {
+    const body = JSON.parse(await readBody(req) || '{}');
+    const badField = ['appId', 'appKey'].find(key => body[key] !== undefined
+      && (typeof body[key] !== 'string' || body[key].length > MAX_PROVIDER_SECRET_LENGTH));
+    if (badField) {
+      return send(res, 400, { error: `${badField} must be a string of at most ${MAX_PROVIDER_SECRET_LENGTH} characters.` });
+    }
+    const secrets = providerSecrets();
+    const current = secrets.adzuna || {};
+    const appId = String(body.appId || '').trim() || String(current.appId || '').trim();
+    const appKey = String(body.appKey || '').trim() || String(current.appKey || '').trim();
+    if (body.clear === true) {
+      delete secrets.adzuna;
+    } else {
+      secrets.adzuna = { ...(appId ? { appId } : {}), ...(appKey ? { appKey } : {}) };
+      if (!secrets.adzuna.appId && !secrets.adzuna.appKey) delete secrets.adzuna;
+    }
+    try {
+      saveProviderSecrets(secrets);
+    } catch (err) {
+      return send(res, err.statusCode || 500, { error: err.message });
+    }
+    config.connections = config.connections || {};
+    if (body.search && typeof body.search === 'object') {
+      const currentSearch = adzunaSearchSettings(config);
+      const keep = (value, fallback, max) => (typeof value === 'string' && value.trim() ? value.trim().slice(0, max) : fallback);
+      const country = String(body.search.country ?? '').trim().toLowerCase();
+      config.connections.adzunaSearch = {
+        what: keep(body.search.what, currentSearch.what, 200),
+        where: keep(body.search.where, currentSearch.where, 120),
+        country: /^[a-z]{2}$/.test(country) ? country : currentSearch.country,
+      };
+    }
+    if (typeof body.enabled === 'boolean') {
+      config.connections.providers = { ...(config.connections.providers || {}), adzuna: body.enabled };
+    }
+    saveConfig(config);
+    writeOnboardingArtifacts(config);
+    const { appId: storedId } = adzunaKeys();
+    return send(res, 200, {
+      ok: true,
+      enabled: Boolean(config.connections?.providers?.adzuna),
+      configured: adzunaConfigured(),
+      fromEnvironment: adzunaFromEnvironment(),
+      appIdHint: storedId ? `${storedId.slice(0, 4)}…` : '',
+      search: adzunaSearchSettings(),
+      connections: connectionStatus(),
+    });
+  }
+
+  if (pathname === '/api/application-notes' && req.method === 'GET') {
+    const url = new URL(req.url, `http://${req.headers.host}`);
+    const company = String(url.searchParams.get('company') || '').trim();
+    const role = String(url.searchParams.get('role') || '').trim();
+    if (!company && !role) return send(res, 400, { error: 'Provide a company or a role.' });
+    const key = identityKeyFor(company, role);
+    const { notes, timeline } = readApplicationNotes(jobDb(), key);
+    return send(res, 200, {
+      ok: true,
+      identityKey: key,
+      notes: notes || { company, role, salary_asked: '', contact: '', applied_via: '', notes: '' },
+      timeline,
+    });
+  }
+
+  if (pathname === '/api/application-notes' && req.method === 'POST') {
+    const body = JSON.parse(await readBody(req) || '{}');
+    const company = String(body.company || '').trim();
+    const role = String(body.role || '').trim();
+    if (!company && !role) return send(res, 400, { error: 'Provide a company or a role.' });
+    const key = identityKeyFor(company, role);
+    upsertApplicationNotes(jobDb(), key, { ...body, company, role });
+    const { notes, timeline } = readApplicationNotes(jobDb(), key);
+    return send(res, 200, { ok: true, identityKey: key, notes, timeline });
+  }
+
+  if (pathname === '/api/application-timeline' && req.method === 'POST') {
+    const body = JSON.parse(await readBody(req) || '{}');
+    const company = String(body.company || '').trim();
+    const role = String(body.role || '').trim();
+    if (!company && !role) return send(res, 400, { error: 'Provide a company or a role.' });
+    const key = identityKeyFor(company, role);
+    if (body.deleteId !== undefined) {
+      deleteTimelineEntry(jobDb(), key, body.deleteId);
+    } else {
+      const note = String(body.note || '').trim();
+      if (!note) return send(res, 400, { error: 'Write what happened before adding it.' });
+      addTimelineEntry(jobDb(), key, body);
+    }
+    const { notes, timeline } = readApplicationNotes(jobDb(), key);
+    return send(res, 200, { ok: true, identityKey: key, notes, timeline });
+  }
+
+  if (pathname === '/api/contacts' && req.method === 'GET') {
+    const rows = jobDb().prepare('SELECT * FROM contacts ORDER BY updated_at DESC, id DESC LIMIT 200').all();
+    return send(res, 200, { contacts: rows });
+  }
+
+  if (pathname === '/api/contacts' && req.method === 'POST') {
+    const body = JSON.parse(await readBody(req) || '{}');
+    const name = dbText(body.name).slice(0, 120);
+    if (!name) return send(res, 400, { error: 'Contact name is required.' });
+    const company = dbText(body.company).slice(0, 120);
+    const role = dbText(body.role).slice(0, 120);
+    const applicationId = (company || role) ? findDbApplicationId(company, role) : null;
+    const now = new Date().toISOString();
+    jobDb().prepare(`
+      INSERT INTO contacts(application_id, name, role, company, email, phone, linkedin_url, notes, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      applicationId,
+      name,
+      role,
+      company,
+      dbText(body.email).slice(0, 160),
+      dbText(body.phone).slice(0, 60),
+      dbText(body.linkedinUrl || body.linkedin_url).slice(0, 300),
+      dbText(body.notes).slice(0, 4000),
+      now,
+      now,
+    );
+    const contacts = jobDb().prepare('SELECT * FROM contacts ORDER BY updated_at DESC, id DESC LIMIT 200').all();
+    return send(res, 200, { ok: true, contacts });
+  }
+
+  if (pathname === '/api/application-follow-up' && req.method === 'POST') {
+    const body = JSON.parse(await readBody(req) || '{}');
+    const company = dbText(body.company);
+    const role = dbText(body.role);
+    if (!company && !role) return send(res, 400, { error: 'Company or role is required.' });
+    const matchedContact = jobDb().prepare(`
+      SELECT id, name, role, notes FROM contacts
+      WHERE LOWER(company) = LOWER(?) ORDER BY updated_at DESC, id DESC LIMIT 1
+    `).get(company) || null;
+    appendApplicationEvent({
+      company,
+      role,
+      type: 'follow_up_sent',
+      at: body.at || new Date().toISOString(),
+      notes: dbText(body.notes || 'Follow-up outreach logged.'),
+      payload: matchedContact ? {
+        contactId: matchedContact.id,
+        contactName: matchedContact.name,
+        contactTitle: matchedContact.role,
+        channel: dbText(body.channel || 'direct'),
+      } : { channel: dbText(body.channel || 'direct') },
+    });
+    return send(res, 200, { ok: true, matchedContact });
+  }
+
+  if (pathname === '/api/application-events' && req.method === 'GET') {
+    const events = jobDb().prepare('SELECT * FROM application_events ORDER BY event_at DESC, id DESC LIMIT 200').all();
+    return send(res, 200, { events });
+  }
+
+  if (pathname === '/api/target-companies' && req.method === 'GET') {
+    return send(res, 200, {
+      ok: true,
+      companies: currentTargetCompanies().map(company => ({
+        ...company,
+        boards: company.boards.map(url => ({ url, provider: classifyBoardUrl(url) })),
+      })),
+    });
+  }
+
+  if (pathname === '/api/target-companies' && req.method === 'POST') {
+    const body = JSON.parse(await readBody(req) || '{}');
+    const incoming = Array.isArray(body.companies) ? body.companies : [];
+    const cleaned = [];
+    const seen = new Set();
+    for (const item of incoming.slice(0, 60)) {
+      const name = String(typeof item === 'string' ? item : item?.name || '').trim().slice(0, 80);
+      if (!name) continue;
+      const key = name.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const boards = [];
+      const rawBoards = typeof item === 'string' ? [] : (Array.isArray(item?.boards) ? item.boards : []);
+      for (const board of rawBoards.slice(0, 6)) {
+        let url = String(typeof board === 'string' ? board : board?.url || '').trim();
+        if (!url) continue;
+        if (!/^https?:\/\//i.test(url)) url = `https://${url}`;
+        try {
+          const parsed = new URL(url);
+          if (!/^https?:$/.test(parsed.protocol)) continue;
+          boards.push(parsed.toString());
+        } catch {}
+      }
+      cleaned.push({ name, boards });
+    }
+    config.connections = config.connections || {};
+    config.connections.targetCompanies = cleaned;
+    saveConfig(config);
+    writeOnboardingArtifacts(config);
+    return send(res, 200, {
+      ok: true,
+      companies: cleaned.map(company => ({
+        ...company,
+        boards: company.boards.map(url => ({ url, provider: classifyBoardUrl(url) })),
+      })),
+      connections: connectionStatus(),
+    });
+  }
+
+  if (pathname === '/api/search-lanes' && req.method === 'GET') {
+    return send(res, 200, { ok: true, query: String(config.connections?.linkedin?.searchQuery || ''), maxLanes: MAX_SEARCH_LANES });
+  }
+
+  if (pathname === '/api/search-lanes' && req.method === 'POST') {
+    const body = JSON.parse(await readBody(req) || '{}');
+    const raw = Array.isArray(body.lanes) ? body.lanes.join('; ') : String(body.query || '');
+    const lanes = splitQueries(raw).map(lane => lane.slice(0, 80));
+    if (!lanes.length) return send(res, 400, { error: 'Provide at least one search lane.' });
+    config.connections = config.connections || {};
+    config.connections.linkedin = {
+      ...(config.connections.linkedin || {}),
+      searchQuery: lanes.join('; '),
+    };
+    saveConfig(config);
+    return send(res, 200, { ok: true, query: lanes.join('; '), lanes, maxLanes: MAX_SEARCH_LANES });
+  }
+
+  if (pathname === '/api/board' && req.method === 'GET') {
+    const db = jobDb();
+    const { rows, fetchedRows, totalRows, rowLimit } = loadBoardRows(db);
+    const state = readScanState();
+    const passedKeys = new Set(
+      (state.decisions || [])
+        .filter(d => /^(pass|passed|skip|skipped|dismiss|dismissed|remove|removed)$/i.test(d.decision || ''))
+        .map(d => identityKeyFor(d.company, d.role)),
+    );
+    return send(res, 200, {
+      roles: rows.map(row => {
+        const score = dbScore(row.score);
+        const identity = identityKeyFor(row.company, row.role);
+        return {
+          identity,
+          title: row.title || [row.role, row.company].filter(Boolean).join(' - '),
+          company: row.company || '',
+          role: row.role || '',
+          link: row.url || '',
+          source: row.source || '',
+          location: row.location || '',
+          comp: row.compensation || '',
+          score,
+          scoreText: row.score_breakdown || '',
+          action: row.recommended_action || '',
+          applyType: row.apply_type || '',
+          verification: row.verification || '',
+          reportFile: row.report_file || '',
+          reportDate: row.scored_at || row.last_seen_at || row.first_seen_at || '',
+          needsDetails: score == null,
+          passed: passedKeys.has(identity),
+          timesSeen: row.timesSeen,
+        };
+      }),
+      shortlistFloor: configuredShortlistFloor(),
+      totalRows,
+      rowLimit,
+      truncated: totalRows > fetchedRows,
+    });
+  }
+
+  if (pathname === '/api/score-jd' && req.method === 'POST') {
+    let body;
+    try {
+      body = JSON.parse(await readBody(req) || '{}');
+    } catch {
+      return send(res, 400, { error: 'Invalid JSON body.' });
+    }
+    const jdText = String(body.jdText || '').trim();
+    const company = String(body.company || '').trim().slice(0, 120);
+    const role = String(body.role || '').trim().slice(0, 160);
+    const url = String(body.url || '').trim();
+    if (jdText.length < 120) return send(res, 400, { error: 'Paste the full job description - that is too short to score.' });
+    if (jdText.length > 200000) return send(res, 400, { error: 'That job description is too large.' });
+    if (!company && !role) return send(res, 400, { error: 'Provide the company or the role this description belongs to.' });
+    if (url && !/^https?:\/\//i.test(url)) return send(res, 400, { error: 'Job URL must be an http(s) link.' });
+    const identity = identityKeyFor(company, role);
+    const existing = jdJobs.get(identity);
+    if (existing && (existing.status === 'queued' || existing.status === 'running')) {
+      return send(res, 409, { error: `Already scoring ${role || company} in the background.` });
+    }
+    const jdPath = existing?.status === 'error' && existing.jdPath
+      ? existing.jdPath
+      : resolve(DATA_ROOT, `pasted-jd-${Date.now()}-${randomBytes(4).toString('hex')}.txt`);
+    writeTextAtomic(jdPath, jdText, { mode: 0o600 });
+    restrictPrivateFile(jdPath);
+    const job = {
+      identity,
+      company,
+      role,
+      url,
+      jdPath,
+      status: 'queued',
+      error: '',
+      queuedAt: new Date().toISOString(),
+      startedAt: '',
+      finishedAt: '',
+      pid: 0,
+      processToken: '',
+    };
+    try {
+      saveJdJobOrThrow(job);
+    } catch (err) {
+      // Preserve the restricted pasted JD file and return an explicit error instead of 202.
+      return send(res, 500, { error: `Could not save background JD queue record: ${err.message || err}`, jdPreserved: true });
+    }
+    jdJobs.set(identity, job);
+    jdJobQueue.push(identity);
+    pumpJdJobQueue();
+    return send(res, 202, { ok: true, job: jdJobSummary(job) });
+  }
+
+  if (pathname === '/api/jd-jobs' && req.method === 'GET') {
+    return send(res, 200, { jobs: [...jdJobs.values()].map(jdJobSummary) });
+  }
+
+  if (pathname === '/api/score-jd/retry' && req.method === 'POST') {
+    let body;
+    try {
+      body = JSON.parse(await readBody(req) || '{}');
+    } catch {
+      return send(res, 400, { error: 'Invalid JSON body.' });
+    }
+    const identity = String(body.identity || '').trim();
+    const job = jdJobs.get(identity);
+    if (!job || job.status !== 'error') return send(res, 404, { error: 'Nothing to retry for that role.' });
+    if (!existsSync(job.jdPath)) return send(res, 404, { error: 'The pasted job description is no longer available on this server - paste it again.' });
+    const nextJob = {
+      ...job,
+      status: 'queued',
+      error: '',
+      queuedAt: new Date().toISOString(),
+      startedAt: '',
+      finishedAt: '',
+      pid: 0,
+      processToken: '',
+    };
+    try {
+      saveJdJobOrThrow(nextJob);
+    } catch (err) {
+      return send(res, 500, { error: `Could not persist retry state: ${err.message || err}` });
+    }
+    Object.assign(job, nextJob);
+    jdJobQueue.push(identity);
+    pumpJdJobQueue();
+    return send(res, 202, { ok: true, job: jdJobSummary(job) });
   }
 
   if (pathname === '/api/scan-state/decision' && req.method === 'POST') {
@@ -4856,10 +5728,21 @@ async function handleApi(req, res, pathname) {
   if (pathname === '/api/chat' && req.method === 'POST') {
     const body = JSON.parse(await readBody(req) || '{}');
     const message = String(body.message || '').trim();
-    if (!message) return send(res, 400, { error: 'Message is required' });
+    if (!message && !(Array.isArray(body.attachments) && body.attachments.length)) {
+      return send(res, 400, { error: 'Message is required' });
+    }
     if (isVerifiedScanRequest(message)) return streamVerifiedScanChat(message, res);
-    const prompt = buildAgentPrompt({ message, view: body.view, attachments: body.attachments });
-    if ((config.llm?.provider || 'openai') === 'anthropic') {
+    let prompt;
+    try {
+      prompt = buildAgentPrompt({ message, view: body.view, attachments: body.attachments });
+    } catch (err) {
+      return send(res, err.statusCode || 400, { error: err.message });
+    }
+    const provider = String(config.llm?.provider || 'openai').toLowerCase();
+    if (provider === 'cursor') {
+      return streamCursor(prompt, res, { displayUserMessage: message, model: body.model });
+    }
+    if (provider === 'anthropic') {
       return streamClaude(prompt, res, { displayUserMessage: message });
     }
     return streamCodex(prompt, res, { displayUserMessage: message, attachments: body.attachments });
@@ -4874,7 +5757,7 @@ async function handleApi(req, res, pathname) {
       return streamVerifiedScanReport(res);
     }
     const args = body.dryRun === false ? ['scan.mjs', '--no-websearch'] : ['scan.mjs', '--dry-run', '--no-websearch'];
-    return streamProcess(process.execPath, args, res);
+    return streamProcessWithEnv(process.execPath, args, res, childEnvForAdzunaScan());
   }
 
   if (pathname === '/api/tailor' && req.method === 'POST') {
@@ -4932,14 +5815,54 @@ function streamHeaders(res) {
   });
 }
 
+function streamCursor(message, res, options = {}) {
+  streamHeaders(res);
+  appendChatLog({ role: 'user', at: new Date().toISOString(), message: options.displayUserMessage || message });
+  setImmediate(async () => {
+    let assistantText = '';
+    try {
+      assistantText = await streamCursorPrompt({
+        prompt: message,
+        cwd: PROFILE_ROOT,
+        model: resolveCursorModel(options.model || '', config, process.env),
+        apiKey: cursorApiKey(),
+        onText: chunk => res.write(chunk),
+      });
+      const displayMessage = options.displayUserMessage || message;
+      const evaluationAction = evaluationActionFromAssistantText(displayMessage, assistantText);
+      if (evaluationAction) {
+        assistantText = `${assistantText.trim()}${evaluationAction}`;
+        res.write(evaluationAction);
+      }
+      appendChatLog({ role: 'assistant', at: new Date().toISOString(), code: 0, message: assistantText });
+      if (options.localEdit) {
+        const event = `\n\n[app-action] ${JSON.stringify(options.localEdit)}\n`;
+        assistantText += event;
+        res.write(event);
+      }
+      res.write('\n\n[process exited with code 0]\n');
+      res.end();
+    } catch (err) {
+      const text = `The Cursor assistant could not answer. ${err.message}\n`;
+      appendChatLog({ role: 'assistant', at: new Date().toISOString(), code: 1, message: assistantText || text });
+      if (!res.writableEnded) {
+        res.write(`${text}\n[process exited with code 1]\n`);
+        res.end();
+      }
+    }
+  });
+}
+
 function streamClaude(message, res, options = {}) {
   streamHeaders(res);
   appendChatLog({ role: 'user', at: new Date().toISOString(), message: options.displayUserMessage || message });
   const claudeBin = resolveClaudeBin();
+  const model = normalizeClaudeModel(config.llm?.model);
   const args = [
     '-p',
     '--allowedTools', 'WebFetch',
     '--permission-mode', CLAUDE_PERMISSION_MODE,
+    ...(model ? ['--model', model] : []),
     '--add-dir', PROFILE_ROOT,
   ];
   const child = spawn(claudeBin, args, { cwd: PROFILE_ROOT, shell: false, env: localClaudeEnv(), stdio: ['pipe', 'pipe', 'pipe'] });
@@ -4987,12 +5910,14 @@ function streamCodex(message, res, options = {}) {
       return isUnder(file, UPLOAD_ROOT) && (mime.startsWith('image/') || /\.(png|jpe?g|webp)$/i.test(String(a.name || file)));
     })
     .flatMap(a => ['--image', resolve(String(a.path || ''))]);
+  const model = String(config.llm?.model || '').trim();
   const args = [
     'exec',
     ...imageArgs,
     '--sandbox', 'read-only',
     '--skip-git-repo-check',
     '--ephemeral',
+    ...(model ? ['-m', model] : []),
     '-C', PROFILE_ROOT,
     '-o', outFile,
     '-',
@@ -5041,6 +5966,8 @@ function streamCodex(message, res, options = {}) {
   });
 }
 
+function streamLocalAction() {}
+
 function streamProcess(command, args, res) {
   streamHeaders(res);
   const child = spawn(command, args, { cwd: APP_ROOT, shell: false, env: localClaudeEnv(), stdio: ['ignore', 'pipe', 'pipe'] });
@@ -5052,10 +5979,25 @@ function streamProcess(command, args, res) {
   });
 }
 
+function streamProcessWithEnv(command, args, res, customEnv) {
+  streamHeaders(res);
+  const child = spawn(command, args, { cwd: APP_ROOT, shell: false, env: customEnv || localClaudeEnv(), stdio: ['ignore', 'pipe', 'pipe'] });
+  child.stdout.on('data', chunk => res.write(chunk.toString()));
+  child.stderr.on('data', chunk => res.write(chunk.toString()));
+  child.on('close', code => {
+    res.write(`\n[process exited with code ${code}]\n`);
+    res.end();
+  });
+}
+
 function streamVerifiedScanReport(res) {
   streamHeaders(res);
   res.write(`Running a verified scan for ${CANDIDATE_FIRST}. I will direct-fetch shortlisted URLs, score them against the locked profile, and save the dated report.\n\n`);
-  const child = spawn(process.execPath, [resolve(APP_ROOT, 'scripts', 'verified_scan.mjs')], { cwd: APP_ROOT, shell: false, env: localClaudeEnv(), stdio: ['ignore', 'pipe', 'pipe'] });
+  const scanEnv = childEnvForCursorScan(localClaudeEnv(), {
+    provider: String(config.llm?.provider || ''),
+    cursorKey: cursorApiKey(),
+  });
+  const child = spawn(process.execPath, [resolve(APP_ROOT, 'scripts', 'verified_scan.mjs')], { cwd: APP_ROOT, shell: false, env: scanEnv, stdio: ['ignore', 'pipe', 'pipe'] });
   let stdout = '';
   let stderr = '';
   child.stdout.on('data', chunk => {
@@ -5085,7 +6027,11 @@ function streamVerifiedScanReport(res) {
 function streamVerifiedScanChat(userMessage, res) {
   streamHeaders(res);
   appendChatLog({ role: 'user', at: new Date().toISOString(), message: userMessage });
-  const child = spawn(process.execPath, [resolve(APP_ROOT, 'scripts', 'verified_scan.mjs')], { cwd: APP_ROOT, shell: false, env: localClaudeEnv(), stdio: ['ignore', 'pipe', 'pipe'] });
+  const scanEnv = childEnvForCursorScan(localClaudeEnv(), {
+    provider: String(config.llm?.provider || ''),
+    cursorKey: cursorApiKey(),
+  });
+  const child = spawn(process.execPath, [resolve(APP_ROOT, 'scripts', 'verified_scan.mjs')], { cwd: APP_ROOT, shell: false, env: scanEnv, stdio: ['ignore', 'pipe', 'pipe'] });
   let stdout = '';
   let stderr = '';
   res.write(`Running a verified scan for ${CANDIDATE_FIRST}. I will save the dated scan report and return the shortlist here.\n\n`);
@@ -5113,66 +6059,269 @@ function streamVerifiedScanChat(userMessage, res) {
   });
 }
 
-function streamTailorPackage(payload, res) {
-  streamHeaders(res);
-  setImmediate(() => {
+function normalizeClaudeModel(value) {
+  const model = String(value || '').trim().toLowerCase();
+  if (['haiku', 'sonnet', 'opus'].includes(model)) return model;
+  if (/^claude-[a-z0-9.-]+$/.test(model)) return model;
+  return '';
+}
+
+function tailorSafeName(value) {
+  return String(value || 'Draft').replace(/[^A-Za-z0-9 ._-]+/g, '_').replace(/^[ ._-]+|[ ._-]+$/g, '').slice(0, 80) || 'Draft';
+}
+
+function tailorFlaggedLanguage(text) {
+  return ['delve', 'tapestry', 'proven track record', 'results-driven'].filter(flag => new RegExp(`\\b${flag}\\b`, 'i').test(text));
+}
+
+async function generateResumeDocxFromMarkdown(markdownText) {
+  const stamp = `${Date.now()}-${Math.random().toString(16).slice(2)}`;
+  const inPath = resolve(DATA_ROOT, `resume-draft-${stamp}.md`);
+  const outPath = resolve(DATA_ROOT, `resume-draft-${stamp}.docx`);
+  try {
+    writeTextAtomic(inPath, markdownText);
+    await runPythonExtraction(['--', packageScriptPath('render_resume_docx.py'), inPath, outPath], '.docx');
+    if (!existsSync(outPath)) throw new Error('DOCX generation produced no file.');
+    return readFileSync(outPath);
+  } finally {
+    try { rmSync(inPath, { force: true }); } catch {}
+    try { rmSync(outPath, { force: true }); } catch {}
+  }
+}
+
+function buildTailoringPrompt(payload) {
+  let resumeText = '';
+  try { resumeText = readFileSync(RESUME_PREVIEW_PATH, 'utf-8').trim(); } catch {}
+  if (resumeText.length < 150) {
+    const canonical = inferCanonicalMasterResume();
+    const textPath = canonical?.path && existsSync(`${canonical.path}.txt`) ? `${canonical.path}.txt` : (canonical?.textPath || '');
+    if (textPath && existsSync(textPath)) resumeText = readFileSync(textPath, 'utf-8').trim();
+  }
+  if (resumeText.length < 150) throw new Error('no usable master resume text was found');
+  const profileBits = [];
+  try {
+    const profile = readProfileJson();
+    for (const [label, value] of [
+      ['Career direction', profile?.targetRoleDirection?.summary],
+      ['Role evidence', profile?.roleEvidence?.summary],
+      ['Strengths', profile?.strengths?.summary],
+    ]) {
+      if (value) profileBits.push(`${label}: ${String(value).slice(0, 1200)}`);
+    }
+  } catch {}
+  const voice = String(config.intake?.tier2?.voice || '').trim();
+  if (voice) profileBits.push(`Voice guardrails: ${voice.slice(0, 800)}`);
+  return [
+    'You are tailoring job-application materials. Use ONLY facts present in the master resume and candidate profile below. Never invent employers, titles, dates, metrics, or credentials. You may reorder, reword, emphasize, and cut.',
+    '',
+    'Output exactly two fenced blocks and nothing else:',
+    '1) A block starting with ```resume-draft and ending with ``` containing the COMPLETE tailored resume in markdown: # for the candidate name line, a plain contact line, ## section headings, ### role/company lines, "- " bullets, **bold** for emphasis. ATS-plain: one column, no tables, no images.',
+    '2) A block starting with ```cover-letter and ending with ``` containing a complete, specific cover letter under 320 words, grounded in the candidate\'s real experience and the company\'s actual context from the job description. No salary discussion. Never open with "I am writing to".',
+    '',
+    'Style: plain, confident, concrete. Avoid: delve, tapestry, proven track record, results-driven, leverage as filler. Do not start consecutive sentences with "I".',
+    '',
+    profileBits.length ? `Candidate profile:\n${profileBits.join('\n')}` : '',
+    '',
+    `Master resume:\n${resumeText.slice(0, 9000)}`,
+    '',
+    `Target job:\nCompany: ${payload.company}\nRole: ${payload.role}\nJob description:\n${payload.jdText.slice(0, 9000)}`,
+  ].join('\n');
+}
+
+async function writeTailoredModelOutput(payload, output, res, providerName) {
+  const resumeMatch = String(output || '').match(/```resume-draft\s*\r?\n([\s\S]*?)\r?\n\s*```/);
+  const letterMatch = String(output || '').match(/```cover-letter\s*\r?\n([\s\S]*?)\r?\n\s*```/);
+  const resumeMarkdown = resumeMatch ? resumeMatch[1].trim() : '';
+  const letterMarkdown = letterMatch ? letterMatch[1].trim() : '';
+  if (resumeMarkdown.length < 300 || letterMarkdown.length < 150) {
+    throw new Error('the assistant reply did not contain complete resume and cover-letter drafts');
+  }
+  const company = tailorSafeName(payload.company);
+  const role = tailorSafeName(payload.role);
+  const candidate = tailorSafeName(CANDIDATE_NAME || 'Candidate');
+  const folder = resolve(PROFILE_ROOT, 'Applications', `${company} - ${role}`);
+  mkdirSync(folder, { recursive: true });
+  const files = [];
+  const resumeMd = resolve(folder, `${candidate} - Resume Draft - ${company} - ${role}.md`);
+  const letterMd = resolve(folder, `${candidate} - Cover Letter Draft - ${company} - ${role}.md`);
+  writeTextAtomic(resumeMd, `${resumeMarkdown}\n`);
+  writeTextAtomic(letterMd, `${letterMarkdown}\n`);
+  files.push(resumeMd, letterMd);
+  try {
+    const resumeDocx = resolve(folder, `${candidate} - Resume Draft - ${company} - ${role}.docx`);
+    const letterDocx = resolve(folder, `${candidate} - Cover Letter Draft - ${company} - ${role}.docx`);
+    writeBufferAtomic(resumeDocx, await generateResumeDocxFromMarkdown(resumeMarkdown));
+    writeBufferAtomic(letterDocx, await generateResumeDocxFromMarkdown(letterMarkdown));
+    files.push(resumeDocx, letterDocx);
+  } catch (docxErr) {
+    res.write(`DOCX rendering was skipped (${String(docxErr.message || docxErr).slice(0, 160)}). Markdown drafts are ready.\n\n`);
+  }
+  const flagged = tailorFlaggedLanguage(`${resumeMarkdown}\n${letterMarkdown}`);
+  const message = [
+    `Package ready — tailored with ${providerName} from the current master resume.`,
+    'For ATS portals, upload the DOCX resume unless the portal asks for PDF.',
+    '',
+    flagged.length
+      ? `Warning: writing scan flagged ${flagged.join(', ')}. Review before submitting.`
+      : 'Writing scan passed: no flagged AI-writing language found.',
+    'Review every line before submitting - tailoring rearranges your real evidence, but you are accountable for accuracy.',
+    '',
+    'Files:',
+    ...files.map(file => `Download: ${basename(file)} | /api/download?path=${encodeURIComponent(encodeDownloadPath(resolve(file)))}`),
+  ].join('\n');
+  return { message, files };
+}
+
+function runSpawnedTextModel(bin, args, prompt, env) {
+  return new Promise((resolvePromise, rejectPromise) => {
+    let settled = false;
+    const child = spawn(bin, args, { cwd: PROFILE_ROOT, shell: false, env, stdio: ['pipe', 'pipe', 'pipe'] });
+    let out = '';
+    let err = '';
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      try { child.kill('SIGKILL'); } catch {}
+      rejectPromise(new Error('tailoring timed out'));
+    }, 300000);
+    child.stdout.on('data', chunk => { out += chunk.toString(); });
+    child.stderr.on('data', chunk => { err += chunk.toString(); });
+    child.on('error', e => { if (settled) return; settled = true; clearTimeout(timer); rejectPromise(e); });
+    child.on('close', code => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (code === 0) resolvePromise(out);
+      else rejectPromise(new Error(((err.trim() || out.trim().slice(-220) || `exit ${code}`)).slice(0, 220)));
+    });
+    child.stdin.end(prompt);
+  });
+}
+
+function runLocalTailorGenerator(payload, res) {
+  return new Promise((resolvePromise, rejectPromise) => {
     const stamp = Date.now();
     const inputPath = packageInputPath('tailor', stamp);
     writeJsonAtomic(inputPath, { ...payload, sourceRoot: PROFILE_ROOT, candidateName: CANDIDATE_NAME, personKey: PERSON_KEY });
-    appendChatLog({ role: 'user', at: new Date().toISOString(), message: `Tailor resume and cover letter for ${payload.company} ${payload.role}` });
     const pythonBin = resolvePythonBin();
     if (!pythonBin) {
-      const message = 'Tailoring could not start because Python is not available. Install python3 or python and try again.';
-      appendChatLog({ role: 'assistant', at: new Date().toISOString(), code: 1, message });
-      res.write(`${message}\n[process exited with code 1]\n`);
-      res.end();
       try { if (existsSync(inputPath)) rmSync(inputPath, { force: true }); } catch {}
+      rejectPromise(new Error('Tailoring could not start because Python is not available. Install python3 or python and try again.'));
       return;
     }
-    const child = spawn(pythonBin, ['--', packageScriptPath('generate_tailored_package.py'), inputPath], { cwd: APP_ROOT, shell: false, env: process.env, stdio: ['ignore', 'pipe', 'pipe'] });
+    const child = spawn(pythonBin, ['--', packageScriptPath('generate_tailored_package.py'), inputPath], { cwd: APP_ROOT, shell: false, env: localClaudeEnv(), stdio: ['ignore', 'pipe', 'pipe'] });
     let stdout = '';
     let stderr = '';
-    child.stdout.on('data', chunk => {
-      stdout += chunk.toString();
-    });
+    child.stdout.on('data', chunk => { stdout += chunk.toString(); });
     child.stderr.on('data', chunk => {
       stderr += chunk.toString();
       res.write(chunk.toString());
     });
     child.on('close', code => {
-      let message = '';
-      if (code === 0) {
-        try {
-          const result = JSON.parse(stdout);
-          const atsFiles = result.atsFiles?.length ? result.atsFiles : result.files || [];
-          const designedFiles = result.designedFiles || [];
-          const flaggedText = result.flaggedLanguage?.length
-            ? `Warning: writing scan flagged ${result.flaggedLanguage.join(', ')}. Review before submitting.`
-            : 'Writing scan passed: no flagged AI-writing language found.';
-          message = [
-            'Package ready.',
-            'For ATS portals, upload the DOCX resume unless the portal asks for PDF. PDFs here are text-based and machine-readable; use PDF when no format is specified or when emailing a recruiter directly.',
-            '',
-            flaggedText,
-            '',
-            'ATS portal files:',
-            ...atsFiles.map(file => `Download: ${basename(file)} | /api/download?path=${encodeURIComponent(encodeDownloadPath(resolve(file)))}`),
-            '',
-            ...(designedFiles.length ? [
-              'Optional designed resume for human review or direct email:',
-              ...designedFiles.map(file => `Download: ${basename(file)} | /api/download?path=${encodeURIComponent(encodeDownloadPath(resolve(file)))}`),
-            ] : []),
-          ].join('\n');
-        } catch {
-          message = 'Package created, but the app could not build download cards. Open Resume Library and search for the company name.';
-        }
-      } else {
-        message = 'Tailoring could not finish. Confirm company, role, and JD text are filled in, then try Tailor for This JD again.';
+      try { if (existsSync(inputPath)) rmSync(inputPath, { force: true }); } catch {}
+      if (code !== 0) {
+        rejectPromise(new Error(stderr.trim() || 'Local draft skeleton generator failed.'));
+        return;
       }
-      appendChatLog({ role: 'assistant', at: new Date().toISOString(), code, message });
-      res.write(`${message}\n[process exited with code ${code}]\n`);
-      res.end();
+      try {
+        const result = JSON.parse(stdout);
+        const atsFiles = result.atsFiles?.length ? result.atsFiles : result.files || [];
+        const designedFiles = result.designedFiles || [];
+        const flaggedText = result.flaggedLanguage?.length
+          ? `Warning: writing scan flagged ${result.flaggedLanguage.join(', ')}. Review before submitting.`
+          : 'Writing scan passed: no flagged AI-writing language found.';
+        const message = [
+          'Package ready (local profile skeleton).',
+          'For ATS portals, upload the DOCX resume unless the portal asks for PDF. PDFs here are text-based and machine-readable; use PDF when no format is specified or when emailing a recruiter directly.',
+          '',
+          flaggedText,
+          '',
+          'ATS portal files:',
+          ...atsFiles.map(file => `Download: ${basename(file)} | /api/download?path=${encodeURIComponent(encodeDownloadPath(resolve(file)))}`),
+          '',
+          ...(designedFiles.length ? [
+            'Optional designed resume for human review or direct email:',
+            ...designedFiles.map(file => `Download: ${basename(file)} | /api/download?path=${encodeURIComponent(encodeDownloadPath(resolve(file)))}`),
+          ] : []),
+        ].join('\n');
+        resolvePromise({ message, files: atsFiles });
+      } catch {
+        resolvePromise({
+          message: 'Package created, but the app could not build download cards. Open Resume Studio and search for the company name.',
+          files: [],
+        });
+      }
     });
+  });
+}
+
+function streamTailorPackage(payload, res) {
+  streamHeaders(res);
+  appendChatLog({ role: 'user', at: new Date().toISOString(), message: `Tailor resume and cover letter for ${payload.company} ${payload.role}` });
+  setImmediate(async () => {
+    const selectedProvider = String(config.llm?.provider || 'openai').toLowerCase();
+    const label = providerDisplayName(selectedProvider);
+    res.write(`Tailoring ${payload.role} at ${payload.company} with ${label}...\n\n`);
+    try {
+      const outcome = await runSelectedTailoring({
+        provider: selectedProvider,
+        payload,
+        runCursor: async p => {
+          const prompt = buildTailoringPrompt(p);
+          const out = await completeCursorPrompt({
+            prompt,
+            cwd: PROFILE_ROOT,
+            model: resolveCursorModel('', config, process.env),
+            apiKey: cursorApiKey(),
+          });
+          return writeTailoredModelOutput(p, out, res, 'Cursor');
+        },
+        runClaude: async p => {
+          const prompt = buildTailoringPrompt(p);
+          const model = normalizeClaudeModel(config.llm?.model);
+          const out = await runSpawnedTextModel(resolveClaudeBin(), claudeTextOnlyArgs({ model }), prompt, localClaudeEnv());
+          return writeTailoredModelOutput(p, out, res, 'Claude');
+        },
+        runCodex: async p => {
+          const prompt = buildTailoringPrompt(p);
+          const outFile = resolve(DATA_ROOT, `codex-tailor-${Date.now()}-${Math.random().toString(16).slice(2)}.txt`);
+          const model = String(config.llm?.model || '').trim();
+          const args = [
+            'exec',
+            '--sandbox', 'read-only',
+            '--skip-git-repo-check',
+            '--ephemeral',
+            ...(model ? ['-m', model] : []),
+            '-C', PROFILE_ROOT,
+            '-o', outFile,
+            '-',
+          ];
+          try {
+            const stdout = await runSpawnedTextModel(resolveCodexBin(), args, prompt, localClaudeEnv());
+            const out = existsSync(outFile) ? readFileSync(outFile, 'utf-8') : stdout;
+            return await writeTailoredModelOutput(p, out, res, 'Codex');
+          } finally {
+            try { if (existsSync(outFile)) rmSync(outFile, { force: true }); } catch {}
+          }
+        },
+        fallback: async (p, fallbackNotice) => {
+          res.write(`${fallbackNotice}\n\n`);
+          const localRes = await runLocalTailorGenerator(p, res);
+          return {
+            ...localRes,
+            message: `${fallbackNotice}\n\n${localRes.message}`,
+          };
+        },
+      });
+      appendChatLog({ role: 'assistant', at: new Date().toISOString(), code: 0, message: outcome.message });
+      res.write(`${outcome.message}\n[process exited with code 0]\n`);
+      res.end();
+    } catch (err) {
+      const message = `Tailoring could not finish: ${err.message || err}`;
+      appendChatLog({ role: 'assistant', at: new Date().toISOString(), code: 1, message });
+      res.write(`${message}\n[process exited with code 1]\n`);
+      res.end();
+    }
   });
 }
 
@@ -5259,7 +6408,7 @@ function streamProfileTailorPackage(payload, res) {
     try { if (existsSync(inputPath)) rmSync(inputPath, { force: true }); } catch {}
     return;
   }
-  const child = spawn(pythonBin, ['--', packageScriptPath('generate_profile_package.py'), inputPath], { cwd: APP_ROOT, shell: false, env: process.env, stdio: ['ignore', 'pipe', 'pipe'] });
+  const child = spawn(pythonBin, ['--', packageScriptPath('generate_profile_package.py'), inputPath], { cwd: APP_ROOT, shell: false, env: localClaudeEnv(), stdio: ['ignore', 'pipe', 'pipe'] });
   let stdout = '';
   let stderr = '';
   res.write([
@@ -5336,6 +6485,18 @@ const server = createServer(async (req, res) => {
     send(res, err.statusCode || 500, { error: err.message });
   }
 });
+
+recoverJdQueue();
+
+function handleProcessExit() {
+  shutdownJdQueue();
+}
+
+process.on('SIGTERM', () => { handleProcessExit(); process.exit(0); });
+process.on('SIGINT', () => { handleProcessExit(); process.exit(0); });
+if (process.platform !== 'win32') {
+  process.on('SIGHUP', () => { handleProcessExit(); process.exit(0); });
+}
 
 server.listen(PORT, HOST, () => {
   console.log(`Suitor (${CANDIDATE_NAME}) web app listening on http://${HOST}:${PORT}`);

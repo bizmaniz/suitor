@@ -4,6 +4,7 @@ import { chromium } from 'playwright';
 import { cpSync, existsSync, mkdirSync, writeFileSync, readFileSync, rmSync, renameSync } from 'fs';
 import { basename, dirname, relative, resolve } from 'path';
 import { fileURLToPath } from 'url';
+import { runSearchLanes, splitQueries } from './linkedin_lanes.mjs';
 
 const APP_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 function envValue(name, legacyName, fallback = '') {
@@ -34,7 +35,7 @@ function profileLocalPath(pathValue, label) {
   return full;
 }
 
-const RUNTIME_ROOT = process.env.SUITOR_RUNTIME_ROOT || process.env.SUITOR_RUNTIME_ROOT
+const RUNTIME_ROOT = process.env.SUITOR_RUNTIME_ROOT
   ? profileLocalPath(envValue('SUITOR_RUNTIME_ROOT', 'SUITOR_RUNTIME_ROOT'), 'SUITOR_RUNTIME_ROOT')
   : resolve(PROFILE_ROOT, '.suitor-runtime');
 const BROWSER_ROOT = resolve(RUNTIME_ROOT, 'browser');
@@ -42,16 +43,22 @@ const USER_DATA_DIR = resolve(BROWSER_ROOT, 'chromium-profile');
 const SCREENSHOT_PATH = resolve(BROWSER_ROOT, 'latest.png');
 const STATUS_PATH = resolve(BROWSER_ROOT, 'status.json');
 const RESULTS_PATH = resolve(BROWSER_ROOT, 'linkedin-results.json');
+const GOOGLE_RESULTS_PATH = resolve(BROWSER_ROOT, 'google-results.json');
 const CANCEL_PATH = resolve(BROWSER_ROOT, 'cancel.flag');
-const DEFAULT_QUERY = envValue('SUITOR_LINKEDIN_QUERY', 'SUITOR_LINKEDIN_QUERY', '"Chief of Staff" OR "Strategic Operations" OR "Director of Partnerships" remote');
+
+const DEFAULT_QUERY = envValue('SUITOR_LINKEDIN_QUERY', 'SUITOR_LINKEDIN_QUERY', 'operations OR program management remote');
 const DEFAULT_LOCATION = envValue('SUITOR_LINKEDIN_LOCATION', 'SUITOR_LINKEDIN_LOCATION', 'United States');
+// 103644278 = United States. Attached by default only for US / empty locations unless SUITOR_LINKEDIN_GEO_ID is explicitly set.
+const RAW_GEO_ID = envValue('SUITOR_LINKEDIN_GEO_ID', 'SUITOR_LINKEDIN_GEO_ID', '');
+const GEO_ID_EXPLICIT = Boolean(String(RAW_GEO_ID || '').trim());
+const DEFAULT_GEO_ID = (value => (/^(none|off|0)$/i.test(value) ? '' : value))(RAW_GEO_ID || '103644278');
 const DEFAULT_WORKPLACE = envValue('SUITOR_LINKEDIN_WORKPLACE', 'SUITOR_LINKEDIN_WORKPLACE', '2');
 const DEFAULT_RECENCY = envValue('SUITOR_LINKEDIN_RECENCY', 'SUITOR_LINKEDIN_RECENCY', 'r604800');
 const DEFAULT_EXPERIENCE = envValue('SUITOR_LINKEDIN_EXPERIENCE', 'SUITOR_LINKEDIN_EXPERIENCE', '4,5,6');
-const DEFAULT_SALARY_BUCKET = envValue('SUITOR_LINKEDIN_SALARY_BUCKET', 'SUITOR_LINKEDIN_SALARY_BUCKET', '5');
+const DEFAULT_SALARY_BUCKET = (value => (/^(none|off|0)$/i.test(value) ? '' : value))(envValue('SUITOR_LINKEDIN_SALARY_BUCKET', 'SUITOR_LINKEDIN_SALARY_BUCKET', '5'));
 const LINKEDIN_MAX_PASSES = Math.max(4, Math.min(Number(envValue('SUITOR_LINKEDIN_MAX_PASSES', 'SUITOR_LINKEDIN_MAX_PASSES', 12)) || 12, 24));
 const LINKEDIN_STAGNANT_PASS_LIMIT = Math.max(2, Math.min(Number(envValue('SUITOR_LINKEDIN_STAGNANT_PASSES', 'SUITOR_LINKEDIN_STAGNANT_PASSES', 3)) || 3, 6));
-const BLOCKED_SOURCE_COMPANY_RE = /\b(swooped|ladders|jobot|cybercoders|robert half|dice|motion recruitment|recruiting|staffing|talent)\b/i;
+const BLOCKED_SOURCE_COMPANY_RE = /\b(swooped|ladders|jobgether|virtualvocations|virtual vocations|jobot|cybercoders|robert half|dice|motion recruitment|hophr|recruiting|staffing|talent)\b/i;
 const DEFAULT_COMP_FLOOR = Number(envValue('SUITOR_COMP_FLOOR', 'SUITOR_COMP_FLOOR', '0')) || 0;
 
 if (!existsSync(RUNTIME_ROOT) && existsSync(LEGACY_RUNTIME_ROOT)) {
@@ -282,12 +289,14 @@ export async function waitForManualLoginClose(page, initialDiagnostics, options 
 }
 
 async function openLogin() {
-  status({ state: 'launching', log: `Opening LinkedIn browser session for ${CANDIDATE_FIRST}. Log in manually, then close the browser window when done.` });
+  status({ activeSource: 'linkedin', sourceLabel: 'LinkedIn', state: 'launching', log: `Opening LinkedIn browser session for ${CANDIDATE_FIRST}. Log in manually, then close the browser window when done.` });
   const context = await launchContext(false);
   const page = context.pages()[0] || await context.newPage();
   await page.goto('https://www.linkedin.com/jobs/', { waitUntil: 'domcontentloaded', timeout: 45000 });
   const diagnostics = await linkedInSessionDiagnostics(page);
   status({
+    activeSource: 'linkedin',
+    sourceLabel: 'LinkedIn',
     state: diagnostics.sessionState === 'logged_in' ? 'logged_in' : diagnostics.state,
     sessionState: diagnostics.sessionState,
     sessionLabel: diagnostics.label,
@@ -301,6 +310,8 @@ async function openLogin() {
   const latestDiagnostics = await waitForManualLoginClose(page, diagnostics);
   await context.close().catch(() => {});
   status({
+    activeSource: 'linkedin',
+    sourceLabel: 'LinkedIn',
     state: latestDiagnostics.sessionState === 'logged_in' ? 'logged_in' : 'idle',
     sessionState: latestDiagnostics.sessionState,
     sessionLabel: latestDiagnostics.label,
@@ -310,7 +321,7 @@ async function openLogin() {
 }
 
 async function diagnoseLinkedInSession() {
-  status({ state: 'diagnosing', log: 'Checking LinkedIn browser session without collecting jobs.' });
+  status({ activeSource: 'linkedin', sourceLabel: 'LinkedIn', state: 'diagnosing', log: 'Checking LinkedIn browser session without collecting jobs.' });
   const context = await launchContext(false);
   const page = context.pages()[0] || await context.newPage();
   try {
@@ -318,6 +329,8 @@ async function diagnoseLinkedInSession() {
     await screenshot(page, 'LinkedIn session diagnostic');
     const diagnostics = await linkedInSessionDiagnostics(page);
     status({
+      activeSource: 'linkedin',
+      sourceLabel: 'LinkedIn',
       state: diagnostics.sessionState === 'logged_in' ? 'logged_in' : diagnostics.state,
       sessionState: diagnostics.sessionState,
       sessionLabel: diagnostics.label,
@@ -326,6 +339,98 @@ async function diagnoseLinkedInSession() {
       log: `LinkedIn session diagnostic: ${diagnostics.label}. ${diagnostics.reason}`,
     });
     return diagnostics;
+  } finally {
+    await context.close().catch(() => {});
+  }
+}
+
+async function openGoogleSession() {
+  status({ activeSource: 'google', sourceLabel: 'Google Careers', state: 'launching', log: `Opening Google Careers browser session for ${CANDIDATE_FIRST}. Close the window when ready.` });
+  const context = await launchContext(false);
+  const page = context.pages()[0] || await context.newPage();
+  await page.goto('https://www.google.com/about/careers/applications/jobs/results/', { waitUntil: 'domcontentloaded', timeout: 45000 });
+  await screenshot(page, 'Google Careers session');
+  await page.waitForEvent('close', { timeout: 0 }).catch(() => {});
+  await context.close().catch(() => {});
+  status({ activeSource: 'google', sourceLabel: 'Google Careers', state: 'idle', log: 'Google Careers browser session closed.' });
+}
+
+async function diagnoseGoogleSession() {
+  status({ activeSource: 'google', sourceLabel: 'Google Careers', state: 'diagnosing', log: 'Checking Google Careers accessibility.' });
+  const context = await launchContext(true);
+  const page = context.pages()[0] || await context.newPage();
+  try {
+    await page.goto('https://www.google.com/about/careers/applications/jobs/results/', { waitUntil: 'domcontentloaded', timeout: 45000 });
+    await page.waitForTimeout(1000);
+    await screenshot(page, 'Google Careers diagnostic');
+    status({
+      activeSource: 'google',
+      sourceLabel: 'Google Careers',
+      state: 'ready',
+      sessionState: 'ready',
+      sessionLabel: 'Accessible',
+      sessionReason: 'Google Careers job results surface loaded.',
+      currentUrl: page.url(),
+      log: 'Google Careers session check succeeded.',
+    });
+  } finally {
+    await context.close().catch(() => {});
+  }
+}
+
+async function searchGoogleCareers(query, limit = 10) {
+  try { if (existsSync(CANCEL_PATH)) rmSync(CANCEL_PATH, { force: true }); } catch {}
+  const effectiveQuery = String(query || '').trim() || DEFAULT_QUERY;
+  const searchUrl = `https://www.google.com/about/careers/applications/jobs/results/?q=${encodeURIComponent(effectiveQuery)}`;
+  status({ activeSource: 'google', sourceLabel: 'Google Careers', state: 'launching', log: `Starting Google Careers search for: ${effectiveQuery}` });
+  const context = await launchContext(true);
+  const page = context.pages()[0] || await context.newPage();
+  try {
+    await page.goto(searchUrl, { waitUntil: 'domcontentloaded', timeout: 45000 });
+    await page.waitForTimeout(2000);
+    await screenshot(page, 'Google Careers search');
+    const items = await page.evaluate(max => {
+      const normalize = v => String(v || '').replace(/\s+/g, ' ').trim();
+      const anchors = Array.from(document.querySelectorAll('a[href*="jobs/results/"]'));
+      const seen = new Set();
+      const out = [];
+      for (const a of anchors) {
+        const href = a.href || '';
+        if (!/jobs\/results\/\d+/i.test(href) || seen.has(href)) continue;
+        seen.add(href);
+        const card = a.closest('li, div[role="listitem"], article, div') || a;
+        const title = normalize(card.querySelector('h3, h2')?.innerText || a.innerText || 'Google Role');
+        const text = normalize(card.innerText || '');
+        out.push({
+          title,
+          company: 'Google',
+          location: (text.match(/(?:Remote|[A-Z][a-z]+,\s*[A-Z]{2})/i) || [''])[0],
+          url: href,
+          source: 'google-browser',
+          snippet: text.slice(0, 900),
+          jdText: text.slice(0, 4000),
+        });
+        if (out.length >= max) break;
+      }
+      return out;
+    }, limit);
+    const payload = {
+      generatedAt: now(),
+      source: 'google',
+      sourceLabel: 'Google Careers',
+      query: effectiveQuery,
+      results: items,
+    };
+    writeJsonAtomic(GOOGLE_RESULTS_PATH, payload);
+    status({
+      activeSource: 'google',
+      sourceLabel: 'Google Careers',
+      state: 'done',
+      currentUrl: page.url(),
+      resultCount: items.length,
+      log: `Google Careers browser search saved ${items.length} candidate result(s).`,
+    });
+    return items;
   } finally {
     await context.close().catch(() => {});
   }
@@ -346,14 +451,31 @@ function parseArgs() {
   return args;
 }
 
-export function linkedInSearchUrl(query) {
+export function isUsLinkedInLocation(location) {
+  const value = String(location || '').trim();
+  if (!value) return true;
+  return /^(united states(?: of america)?|usa|u\.s\.a\.?|u\.s\.?|us)$/i.test(value);
+}
+
+export function linkedInSearchUrl(query, options = {}) {
+  const envLoc = process.env.SUITOR_LINKEDIN_LOCATION !== undefined ? String(process.env.SUITOR_LINKEDIN_LOCATION).trim() : DEFAULT_LOCATION;
+  const location = options.location !== undefined ? String(options.location || '').trim() : envLoc;
+  const rawGeo = options.geoId !== undefined ? String(options.geoId || '').trim() : String(process.env.SUITOR_LINKEDIN_GEO_ID ?? RAW_GEO_ID).trim();
+  const geoExplicit = options.geoId !== undefined ? Boolean(rawGeo) : (process.env.SUITOR_LINKEDIN_GEO_ID !== undefined ? Boolean(rawGeo) : GEO_ID_EXPLICIT);
+  const geoId = (/^(none|off|0)$/i.test(rawGeo) ? '' : (rawGeo || '103644278'));
+  const rawSalary = options.salaryBucket !== undefined ? String(options.salaryBucket) : String(process.env.SUITOR_LINKEDIN_SALARY_BUCKET ?? DEFAULT_SALARY_BUCKET);
+  const salaryBucket = /^(none|off|0)$/i.test(rawSalary.trim()) ? '' : rawSalary.trim();
+
   const params = new URLSearchParams();
   params.set('keywords', query || DEFAULT_QUERY);
-  params.set('location', DEFAULT_LOCATION);
+  if (location) params.set('location', location);
+  if (geoId && (geoExplicit || isUsLinkedInLocation(location))) {
+    params.set('geoId', geoId);
+  }
   if (DEFAULT_WORKPLACE) params.set('f_WT', DEFAULT_WORKPLACE);
   if (DEFAULT_RECENCY) params.set('f_TPR', DEFAULT_RECENCY);
   if (DEFAULT_EXPERIENCE) params.set('f_E', DEFAULT_EXPERIENCE);
-  if (DEFAULT_SALARY_BUCKET) params.set('f_SB2', DEFAULT_SALARY_BUCKET);
+  if (salaryBucket) params.set('f_SB2', salaryBucket);
   return `https://www.linkedin.com/jobs/search/?${params.toString()}`;
 }
 
@@ -361,7 +483,7 @@ export function linkedInFilterSummary() {
   const workplace = DEFAULT_WORKPLACE === '2' ? 'Remote' : DEFAULT_WORKPLACE ? `Workplace ${DEFAULT_WORKPLACE}` : 'Any workplace';
   const recency = DEFAULT_RECENCY === 'r604800' ? 'Past week' : DEFAULT_RECENCY === 'r86400' ? 'Past 24 hours' : DEFAULT_RECENCY || 'Any recency';
   const experience = DEFAULT_EXPERIENCE ? 'Mid-Senior, Director, Executive' : 'Any level';
-  const salary = DEFAULT_SALARY_BUCKET ? 'LinkedIn salary bucket 5' : 'No salary bucket';
+  const salary = DEFAULT_SALARY_BUCKET ? `LinkedIn salary bucket ${DEFAULT_SALARY_BUCKET}` : 'No salary bucket';
   return `${workplace}; ${DEFAULT_LOCATION}; ${recency}; ${experience}; ${salary}; Easy Apply excluded after result extraction.`;
 }
 
@@ -422,7 +544,7 @@ async function linkedInSessionDiagnostics(page) {
       hasLoginInput: Boolean(document.querySelector('input[name="session_key"], input[name="session_password"], input#username, input#password')),
       hasChallenge: Boolean(document.querySelector('[id*="captcha" i], [class*="captcha" i], form[action*="checkpoint"], input[name="pin"]')),
       hasLoggedInNav: Boolean(document.querySelector('a[href*="/feed/"], a[href*="/mynetwork/"], a[href*="/messaging/"], a[href*="/notifications/"], button[aria-label*="Me" i]')),
-      hasJobsSurface: Boolean(document.querySelector('a[href*="/jobs/view/"], .jobs-search-results-list, .jobs-search__job-details--wrapper, .jobs-home-scalable-nav, .jobs-details')),
+      hasJobsSurface: Boolean(document.querySelector('a[href*="/jobs/view/"], [componentkey^="job-card-component-ref-"], [data-view-name="job-card"], [data-job-id], .jobs-search-results-list, .jobs-search__job-details--wrapper, .jobs-home-scalable-nav, .jobs-details')),
     };
   }).catch(() => ({
     url: page.url(),
@@ -463,9 +585,42 @@ export function linkedInJobKey(value = {}) {
   }
 }
 
-async function collectLinkedInJobSeeds(page, limit, excludedKeys = []) {
+export async function collectLinkedInJobSeeds(page, limit, excludedKeys = []) {
   return page.evaluate(({ max, excluded }) => {
     const normalize = value => String(value || '').replace(/\s+/g, ' ').trim();
+    const cardLines = value => String(value || '')
+      .replace(/\r\n/g, '\n')
+      .replace(/\r/g, '\n')
+      .split(/\n|\s{2,}/)
+      .map(line => line.replace(/\s+/g, ' ').trim())
+      .filter(Boolean);
+    const cleanCardTitle = value => normalize(value)
+      .replace(/^selected,\s*/i, '')
+      .replace(/\s*\(verified job\)$/i, '')
+      .trim();
+    const isNonJobUiText = value => /^(?:share negative feedback|share feedback|give feedback|dismiss|hide job|save job|reset|clear|skip to\b|jobs|my network|messaging|notifications|for business|try premium|learn more|cancel|close)$/i.test(value)
+      || /negative feedback|not helpful|why are these results/i.test(value);
+    const isCardBadgeOrMetaLine = value => /^(?:promoted|viewed|applied|saved|easy apply|actively reviewing|be an early applicant|posted \d+|\d+\s+(?:minute|hour|day|week|month)s?\s+ago|reposted|\$\s?\d+|within \d+ miles|remote|hybrid|on-site)$/i.test(value);
+    const extractSalaryText = line => {
+      const cleaned = String(line || '').replace(/\s*(?:\u00B7|-\s*401\(k\)|\+\d+\s*benefit).*$/i, '').trim();
+      return cleaned || line;
+    };
+    const salaryPattern = /\$\s?\d+(?:,\d{3})?(?:\.\d+)?\s*(?:K|k|M|m)?(?:\/\s*(?:yr|year)|\s*per\s+year)?(?:\s*(?:-|–|—|to)\s*\$?\s?\d+(?:,\d{3})?(?:\.\d+)?\s*(?:K|k|M|m)?(?:\/\s*(?:yr|year)|\s*per\s+year)?)?/i;
+    const locationPattern = /remote|hybrid|on-site|united states|canada|united kingdom|\b[A-Z][a-z]+(?:\s+[A-Z][a-z]+)*,\s*[A-Z]{2}\b/i;
+
+    const canonicalJobUrl = rawUrl => {
+      const url = String(rawUrl || '').trim();
+      try {
+        const parsed = new URL(url);
+        const currentJobId = parsed.searchParams.get('currentJobId');
+        if (currentJobId && /^\d+$/.test(currentJobId)) return `https://www.linkedin.com/jobs/view/${currentJobId}/`;
+        const match = parsed.pathname.match(/\/jobs\/view\/(\d+)/i);
+        if (match) return `https://www.linkedin.com/jobs/view/${match[1]}/`;
+        return `${parsed.origin}${parsed.pathname}`;
+      } catch {
+        return url.split('?')[0];
+      }
+    };
     const jobKey = rawUrl => {
       const url = String(rawUrl || '').trim();
       try {
@@ -479,32 +634,120 @@ async function collectLinkedInJobSeeds(page, limit, excludedKeys = []) {
         return url.split('?')[0].toLowerCase();
       }
     };
+
     const excludedSet = new Set(excluded || []);
-    const anchors = Array.from(document.querySelectorAll('a[href*="/jobs/view/"], a[href*="currentJobId="]'));
     const rows = [];
     const seen = new Set();
-    for (const anchor of anchors) {
-      const href = anchor.href ? anchor.href.split('?')[0] : '';
-      const key = jobKey(anchor.href || href);
-      const title = normalize(anchor.innerText || anchor.getAttribute('aria-label') || '');
-      if (!href || !title || title.length < 4) continue;
+    let visibleCount = 0;
+
+    // 1. Modern LinkedIn SDUI job cards (/jobs/search-results/)
+    const sduiCards = Array.from(document.querySelectorAll('[role="button"][componentkey^="job-card-component-ref-"], [componentkey^="job-card-component-ref-"]'));
+    const seenSduiIds = new Set();
+    for (const card of sduiCards) {
+      const compKey = String(card.getAttribute('componentkey') || '');
+      const idMatch = compKey.match(/job-card-component-ref-(\d+)/i);
+      if (!idMatch) continue;
+      const jobId = idMatch[1];
+      if (seenSduiIds.has(jobId)) continue;
+      seenSduiIds.add(jobId);
+      visibleCount += 1;
+      const key = `linkedin:${jobId}`;
+      const href = `https://www.linkedin.com/jobs/view/${jobId}/`;
       if (seen.has(key) || excludedSet.has(key)) continue;
+      const lines = cardLines(card.innerText || '');
+      if (!lines.length) continue;
+      const cleanedFirst = cleanCardTitle(lines[0]);
+      const cleanedSecond = lines[1] ? cleanCardTitle(lines[1]) : '';
+      const hasDuplicateHeader = Boolean(cleanedSecond && cleanedSecond === cleanedFirst);
+      const title = cleanedFirst;
+      if (!title || title.length < 4 || isNonJobUiText(title)) continue;
       seen.add(key);
-      const card = anchor.closest('[data-job-id], li, div');
-      const text = normalize(card?.innerText || '');
-      const lines = text.split(/\s{2,}|\n/).map(normalize).filter(Boolean);
-      const company = lines.find(line => line !== title && line.length > 1 && line.length < 80) || '';
-      const location = lines.find(line => /remote|hybrid|united states|atlanta|new york|san francisco|boston|austin|charlotte|nashville/i.test(line)) || '';
-      rows.push({ key, title, company, location, url: href, source: 'linkedin-browser', snippet: text.slice(0, 700) });
+      const metaLines = lines.slice(hasDuplicateHeader ? 2 : 1);
+      const company = metaLines.find(line => line !== title && cleanCardTitle(line) !== title && !isCardBadgeOrMetaLine(line) && !salaryPattern.test(line) && line.length > 1 && line.length < 80) || '';
+      const location = metaLines.find(line => line !== company && locationPattern.test(line)) || '';
+      const rawSalary = metaLines.find(line => salaryPattern.test(line)) || '';
+      const salary = rawSalary ? extractSalaryText(rawSalary) : '';
+      rows.push({
+        key,
+        title,
+        company,
+        location,
+        salary,
+        compensation: salary,
+        url: href,
+        source: 'linkedin-browser',
+        snippet: lines.join(' ').slice(0, 700),
+      });
+      if (rows.length >= max) return { rows, visibleCount };
+    }
+
+    // 2. Classic anchor-based cards
+    const anchors = Array.from(document.querySelectorAll('a[href*="/jobs/view/"], a[href*="currentJobId="]'));
+    for (const anchor of anchors) {
+      const rawHref = anchor.href || '';
+      const isDirectJobView = /\/jobs\/view\/\d+/i.test(rawHref);
+      const jobCardContainer = anchor.closest('[data-job-id], .job-card-container, .jobs-search-results__list-item, .scaffold-layout__list-item, li');
+      if (!isDirectJobView && !jobCardContainer) continue;
+      const ariaLabel = normalize(anchor.getAttribute('aria-label') || '');
+      const title = cleanCardTitle(anchor.innerText || ariaLabel || '');
+      if (!title || title.length < 4 || isNonJobUiText(title) || isNonJobUiText(ariaLabel)) continue;
+      visibleCount += 1;
+      if (rows.length >= max) break;
+      const href = canonicalJobUrl(rawHref);
+      const key = jobKey(rawHref || href);
+      if (!href || seen.has(key) || excludedSet.has(key)) continue;
+      seen.add(key);
+      const card = jobCardContainer || anchor.closest('li, div');
+      const lines = cardLines(card?.innerText || '');
+      const text = lines.join(' ') || normalize(card?.innerText || '');
+      const company = lines.find(line => line !== title && cleanCardTitle(line) !== title && !isCardBadgeOrMetaLine(line) && line.length > 1 && line.length < 80) || '';
+      const location = lines.find(line => line !== company && locationPattern.test(line)) || '';
+      const rawSalary = lines.find(line => salaryPattern.test(line)) || '';
+      const salary = rawSalary ? extractSalaryText(rawSalary) : '';
+      rows.push({ key, title, company, location, salary, compensation: salary, url: href, source: 'linkedin-browser', snippet: text.slice(0, 700) });
       if (rows.length >= max) break;
     }
-    return { rows, visibleCount: anchors.length };
+
+    // 3. Card-only nodes without /jobs/view/ anchors ([data-job-id], [data-occludable-job-id])
+    const dataCards = Array.from(document.querySelectorAll('[data-job-id], li[data-occludable-job-id]'));
+    for (const card of dataCards) {
+      if (rows.length >= max) break;
+      const id = String(card.getAttribute('data-job-id') || card.getAttribute('data-occludable-job-id') || '').trim();
+      if (!/^\d+$/.test(id)) continue;
+      visibleCount += 1;
+      const key = `linkedin:${id}`;
+      if (seen.has(key) || excludedSet.has(key)) continue;
+      const lines = cardLines(card.innerText || '');
+      if (!lines.length) continue;
+      const title = cleanCardTitle(lines[0]);
+      if (!title || title.length < 4 || isNonJobUiText(title)) continue;
+      seen.add(key);
+      const meta = lines.slice(1);
+      const company = meta.find(line => line !== title && !isCardBadgeOrMetaLine(line) && line.length > 1 && line.length < 80) || '';
+      const location = meta.find(line => line !== company && locationPattern.test(line)) || '';
+      const rawSalary = meta.find(line => salaryPattern.test(line)) || '';
+      const salary = rawSalary ? extractSalaryText(rawSalary) : '';
+      rows.push({
+        key,
+        title,
+        company,
+        location,
+        salary,
+        compensation: salary,
+        url: `https://www.linkedin.com/jobs/view/${id}/`,
+        source: 'linkedin-browser',
+        snippet: lines.join(' ').slice(0, 700),
+      });
+    }
+
+    return { rows, visibleCount };
   }, { max: limit, excluded: excludedKeys });
 }
 
 async function scrollLinkedInResultsPane(page) {
   return page.evaluate(() => {
     const candidates = [
+      '[componentkey="SearchResultsMainContent"]',
       '.jobs-search-results-list',
       '.scaffold-layout__list',
       '.scaffold-layout__list-container',
@@ -517,7 +760,11 @@ async function scrollLinkedInResultsPane(page) {
     const scrollables = Array.from(document.querySelectorAll('main, section, div, ul'))
       .filter(node => node && node.scrollHeight > node.clientHeight + 200);
     const all = [...containers, ...scrollables];
-    let target = all.find(node => {
+    const target = all.find(node => (
+      node.scrollHeight > node.clientHeight + 200
+      && node.querySelector('[componentkey^="job-card-component-ref-"], [data-job-id], a[href*="/jobs/view/"]')
+      && !/\babout the job\b/i.test(String(node.innerText || ''))
+    )) || all.find(node => {
       const text = String(node.innerText || '');
       return node.scrollHeight > node.clientHeight + 200 && /apply|promoted|viewed|remote|hybrid/i.test(text);
     }) || all.find(node => node.scrollHeight > node.clientHeight + 200);
@@ -547,22 +794,28 @@ async function scrollLinkedInResultsPane(page) {
 
 async function enrichLinkedInJob(page, seed) {
   try {
-    await page.evaluate(url => {
-      const clean = String(url || '').split('?')[0];
+    await page.evaluate(seedData => {
+      const clean = String(seedData.url || '').split('?')[0];
+      const idMatch = String(seedData.key || '').match(/^linkedin:(\d+)/i) || clean.match(/\/jobs\/view\/(\d+)/i);
+      const jobId = idMatch ? idMatch[1] : '';
+      const sdui = jobId ? document.querySelector(`[componentkey="job-card-component-ref-${jobId}"]`) : null;
       const link = Array.from(document.querySelectorAll('a[href*="/jobs/view/"], a[href*="currentJobId="]'))
-        .find(anchor => String(anchor.href || '').split('?')[0] === clean);
-      const target = link?.closest('[data-job-id], li, div') || link;
+        .find(anchor => (jobId && anchor.href.includes(jobId)) || String(anchor.href || '').split('?')[0] === clean);
+      const dataCard = !sdui && !link && jobId
+        ? document.querySelector(`[data-job-id="${jobId}"], li[data-occludable-job-id="${jobId}"]`)
+        : null;
+      const target = sdui || link?.closest('[data-job-id], li, div') || dataCard || link;
       (target || link)?.scrollIntoView?.({ block: 'center', inline: 'nearest' });
-      link?.click?.();
-      if (!link) target?.click?.();
-    }, seed.url);
+      if (link) link.click?.();
+      else target?.click?.();
+    }, seed);
     await page.waitForTimeout(1400);
     await screenshot(page, `LinkedIn detail: ${seed.title}`);
   } catch {}
 
   const detail = await page.evaluate(seedData => {
     const normalize = value => String(value || '').replace(/\s+/g, ' ').trim();
-    const detailRoot = document.querySelector('.jobs-search__job-details--wrapper, .jobs-details, .jobs-details__main-content, main') || document.body;
+    const detailRoot = document.querySelector('[componentkey*="JobDetails"], .jobs-search__job-details--wrapper, .jobs-details, .jobs-details__main-content, main') || document.body;
     const actionNodes = Array.from(detailRoot.querySelectorAll('button, a'));
     const buttonTexts = actionNodes.map(node => normalize(node.innerText || node.getAttribute('aria-label') || '')).filter(Boolean);
     const easyApply = buttonTexts.some(text => /^easy apply\b/i.test(text));
@@ -583,6 +836,7 @@ async function enrichLinkedInJob(page, seed) {
       title ? `Title: ${title}` : '',
       company ? `Company: ${company}` : '',
       location ? `Location: ${location}` : '',
+      seedData.salary ? `Compensation: ${seedData.salary}` : '',
       applyButton ? `Apply button: ${applyButton}` : '',
       description || detailText,
     ].filter(Boolean).join('\n\n').slice(0, 15000);
@@ -672,97 +926,124 @@ export async function extractLinkedInJobs(page, limit, options = {}) {
   return enriched;
 }
 
-async function searchLinkedIn(query, limit = 10) {
+async function searchSingleLinkedInLane(page, laneQuery, limit, floors) {
+  const results = [];
+  await page.goto(linkedInSearchUrl(laneQuery), { waitUntil: 'domcontentloaded', timeout: 60000 });
+  status({ state: 'searching', currentUrl: page.url(), log: `LinkedIn search page loaded for: ${laneQuery}` });
+  await screenshot(page, `search loaded (${laneQuery})`);
+  const diagnostics = await linkedInSessionDiagnostics(page);
+  status({
+    state: diagnostics.searchAllowed ? 'searching' : diagnostics.state,
+    sessionState: diagnostics.sessionState,
+    sessionLabel: diagnostics.label,
+    sessionReason: diagnostics.reason,
+    currentUrl: page.url(),
+    log: `LinkedIn session check: ${diagnostics.label}. ${diagnostics.reason}`,
+  });
+  if (!diagnostics.searchAllowed) {
+    const nextStep = diagnostics.sessionState === 'needs_login'
+      ? 'Click Open LinkedIn Session, log in manually, close the browser, then run search again.'
+      : 'Open LinkedIn manually in the profile-local browser session and resolve the page before searching again.';
+    status({ state: diagnostics.state, currentUrl: page.url(), log: `${diagnostics.reason} ${nextStep}` });
+    return { results: [], skippedBelowComp: [], inspectedUniqueCount: 0, filters: linkedInFilterSummary(), abortedSession: true };
+  }
+  const seenKeys = new Set();
+  const inspectTarget = Math.max(limit, Math.min(Number(envValue('SUITOR_LINKEDIN_INSPECT_LIMIT', 'SUITOR_LINKEDIN_INSPECT_LIMIT', Math.max(25, limit * 5))) || Math.max(25, limit * 5), 50));
+  let stagnantPasses = 0;
+  for (let step = 0; step < LINKEDIN_MAX_PASSES; step += 1) {
+    if (cancelled()) {
+      status({ state: 'cancelled', currentUrl: page.url(), log: 'LinkedIn browser search was cancelled.' });
+      return { results, skippedBelowComp: [], inspectedUniqueCount: seenKeys.size, filters: linkedInFilterSummary(), cancelled: true };
+    }
+    await page.waitForTimeout(1800 + step * 400);
+    await screenshot(page, `search pass ${step + 1}`);
+    const remainingEligibleSlots = Math.max(1, limit - results.length);
+    const { items: batch, stats } = await extractLinkedInJobs(page, remainingEligibleSlots, {
+      seenKeys,
+      includeStats: true,
+      seedLimit: Math.min(10, Math.max(remainingEligibleSlots * 2, 6)),
+    });
+    for (const item of batch) {
+      const key = item.key || linkedInJobKey(item);
+      if (!results.some(existing => (existing.key || linkedInJobKey(existing)) === key)) results.push(item);
+    }
+    const scroll = await scrollLinkedInResultsPane(page);
+    const noNew = !stats.newSeedCount;
+    stagnantPasses = noNew ? stagnantPasses + 1 : 0;
+    status({
+      state: 'searching',
+      currentUrl: page.url(),
+      log: `LinkedIn pass ${step + 1}: ${stats.visibleCount} visible, ${stats.newSeedCount} new, ${stats.opened} opened, ${stats.captured} captured, ${stats.skippedEasyApply} Easy Apply skipped, ${stats.skippedBlocked} blocked-source skipped. ${seenKeys.size}/${inspectTarget} unique inspected; ${results.length}/${limit} candidate details captured. Scroll ${scroll.moved ? 'advanced' : 'did not advance'}.`,
+    });
+    if (results.length >= limit) break;
+    if (seenKeys.size >= inspectTarget) break;
+    if (stagnantPasses >= LINKEDIN_STAGNANT_PASS_LIMIT) break;
+  }
+  const sourceFiltered = results.filter(result => !isBlockedSourceResult(result));
+  const skippedBelowComp = sourceFiltered.filter(result => isKnownBelowCompFloor(result, floors));
+  const eligibleResults = sourceFiltered.filter(result => !isKnownBelowCompFloor(result, floors));
+  return {
+    results: eligibleResults.slice(0, limit),
+    skippedBelowComp: skippedBelowComp.map(result => ({
+      title: result.title || '',
+      company: result.company || '',
+      location: result.location || '',
+      url: result.url || '',
+      compensation: compensationRangeFromText([result.compensation, result.salary, result.snippet, result.jdText].filter(Boolean).join('\n'))?.text || '',
+    })),
+    inspectedUniqueCount: seenKeys.size,
+    filters: linkedInFilterSummary(),
+    cancelled: cancelled(),
+  };
+}
+
+async function searchLinkedIn(rawQuery, limit = 10) {
+  // Clear stale cancel flag ONLY once before the multi-lane run begins so cancelling mid-lane stops all remaining lanes.
   try { if (existsSync(CANCEL_PATH)) rmSync(CANCEL_PATH, { force: true }); } catch {}
-  status({ state: 'launching', log: `Starting LinkedIn browser search for: ${query || DEFAULT_QUERY}` });
-  status({ state: 'launching', log: `Applying LinkedIn filters: ${linkedInFilterSummary()}` });
+  const queries = splitQueries(rawQuery || DEFAULT_QUERY);
+  const lanes = (queries.length ? queries : [DEFAULT_QUERY]).map(q => ({ query: q }));
+  status({ activeSource: 'linkedin', sourceLabel: 'LinkedIn', state: 'launching', log: `Starting LinkedIn browser search (${lanes.length} lane${lanes.length === 1 ? '' : 's'}, up to ${limit} per lane)` });
+  status({ activeSource: 'linkedin', sourceLabel: 'LinkedIn', state: 'launching', log: `Applying LinkedIn filters: ${linkedInFilterSummary()}` });
   const context = await launchContext(false);
   const page = context.pages()[0] || await context.newPage();
-  const results = [];
+  const floors = configuredCompFloors();
   try {
-    await page.goto(linkedInSearchUrl(query), { waitUntil: 'domcontentloaded', timeout: 60000 });
-    status({ state: 'searching', currentUrl: page.url(), log: 'LinkedIn search page loaded.' });
-    await screenshot(page, 'search loaded');
-    const diagnostics = await linkedInSessionDiagnostics(page);
-    status({
-      state: diagnostics.searchAllowed ? 'searching' : diagnostics.state,
-      sessionState: diagnostics.sessionState,
-      sessionLabel: diagnostics.label,
-      sessionReason: diagnostics.reason,
-      currentUrl: page.url(),
-      log: `LinkedIn session check: ${diagnostics.label}. ${diagnostics.reason}`,
-    });
-    if (!diagnostics.searchAllowed) {
-      const nextStep = diagnostics.sessionState === 'needs_login'
-        ? 'Click Open LinkedIn Session, log in manually, close the browser, then run search again.'
-        : 'Open LinkedIn manually in the profile-local browser session and resolve the page before searching again.';
-      status({ state: diagnostics.state, currentUrl: page.url(), log: `${diagnostics.reason} ${nextStep}` });
-      return [];
-    }
-    const seenKeys = new Set();
-    const inspectTarget = Math.max(limit, Math.min(Number(envValue('SUITOR_LINKEDIN_INSPECT_LIMIT', 'SUITOR_LINKEDIN_INSPECT_LIMIT', Math.max(25, limit * 5))) || Math.max(25, limit * 5), 50));
-    let stagnantPasses = 0;
-    for (let step = 0; step < LINKEDIN_MAX_PASSES; step += 1) {
-      if (cancelled()) {
-        status({ state: 'cancelled', currentUrl: page.url(), log: 'LinkedIn browser search was cancelled.' });
-        return results;
-      }
-      await page.waitForTimeout(1800 + step * 400);
-      await screenshot(page, `search pass ${step + 1}`);
-      const remainingEligibleSlots = Math.max(1, limit - results.length);
-      const { items: batch, stats } = await extractLinkedInJobs(page, remainingEligibleSlots, {
-        seenKeys,
-        includeStats: true,
-        seedLimit: Math.min(10, Math.max(remainingEligibleSlots * 2, 6)),
-      });
-      for (const item of batch) {
-        const key = item.key || linkedInJobKey(item);
-        if (!results.some(existing => (existing.key || linkedInJobKey(existing)) === key)) results.push(item);
-      }
-      const scroll = await scrollLinkedInResultsPane(page);
-      const noNew = !stats.newSeedCount;
-      stagnantPasses = noNew ? stagnantPasses + 1 : 0;
-      status({
-        state: 'searching',
-        currentUrl: page.url(),
-        log: `LinkedIn pass ${step + 1}: ${stats.visibleCount} visible, ${stats.newSeedCount} new, ${stats.opened} opened, ${stats.captured} captured, ${stats.skippedEasyApply} Easy Apply skipped, ${stats.skippedBlocked} blocked-source skipped. ${seenKeys.size}/${inspectTarget} unique inspected; ${results.length}/${limit} candidate details captured. Scroll ${scroll.moved ? 'advanced' : 'did not advance'}.`,
-      });
-      if (results.length >= limit) break;
-      if (seenKeys.size >= inspectTarget) {
-        status({ state: 'searching', currentUrl: page.url(), log: `LinkedIn inspection target reached: ${seenKeys.size} unique result${seenKeys.size === 1 ? '' : 's'} inspected.` });
-        break;
-      }
-      if (stagnantPasses >= LINKEDIN_STAGNANT_PASS_LIMIT) {
-        status({ state: 'searching', currentUrl: page.url(), log: `LinkedIn search stopped after ${stagnantPasses} pass${stagnantPasses === 1 ? '' : 'es'} with no new result cards. This usually means the result pane is exhausted or LinkedIn did not advance.` });
-        break;
-      }
-    }
-    const floors = configuredCompFloors();
-    const sourceFiltered = results.filter(result => !isBlockedSourceResult(result));
-    const skippedBelowComp = sourceFiltered.filter(result => isKnownBelowCompFloor(result, floors));
-    const eligibleResults = sourceFiltered.filter(result => !isKnownBelowCompFloor(result, floors));
+    let abortedSession = false;
+    const summary = await runSearchLanes(
+      lanes,
+      limit,
+      async (laneQuery, perLane) => {
+        const res = await searchSingleLinkedInLane(page, laneQuery, perLane, floors);
+        if (res.abortedSession) {
+          abortedSession = true;
+          return { ...res, cancelled: true };
+        }
+        return res;
+      },
+      msg => status({ activeSource: 'linkedin', sourceLabel: 'LinkedIn', state: 'searching', log: msg }),
+      () => cancelled(),
+    );
+    if (abortedSession) return [];
     const payload = {
       generatedAt: now(),
-      query: query || DEFAULT_QUERY,
-      filters: linkedInFilterSummary(),
+      source: 'linkedin',
+      sourceLabel: 'LinkedIn',
+      query: summary.query,
+      lanes: summary.lanes,
+      filters: summary.filters || linkedInFilterSummary(),
       compFloor: floors.defaultFloor,
-      inspectedUniqueCount: seenKeys.size,
-      inspectionTarget: inspectTarget,
-      skippedBelowComp: skippedBelowComp.map(result => ({
-        title: result.title || '',
-        company: result.company || '',
-        location: result.location || '',
-        url: result.url || '',
-        compensation: compensationRangeFromText([result.compensation, result.salary, result.snippet, result.jdText].filter(Boolean).join('\n'))?.text || '',
-      })),
-      results: eligibleResults.slice(0, limit),
+      inspectedUniqueCount: summary.inspectedUniqueCount,
+      skippedBelowComp: summary.skippedBelowComp,
+      results: summary.results,
     };
     writeJsonAtomic(RESULTS_PATH, payload);
     status({
-      state: 'done',
+      activeSource: 'linkedin',
+      sourceLabel: 'LinkedIn',
+      state: summary.cancelled ? 'cancelled' : 'done',
       currentUrl: page.url(),
       resultCount: payload.results.length,
-      log: `LinkedIn browser search saved ${payload.results.length} candidate results.${skippedBelowComp.length ? ` Skipped ${skippedBelowComp.length} result${skippedBelowComp.length === 1 ? '' : 's'} with explicit below-floor compensation.` : ''}`,
+      log: `LinkedIn browser search saved ${payload.results.length} candidate results.${payload.skippedBelowComp.length ? ` Skipped ${payload.skippedBelowComp.length} result${payload.skippedBelowComp.length === 1 ? '' : 's'} with explicit below-floor compensation.` : ''}`,
     });
     return payload.results;
   } finally {
@@ -794,6 +1075,20 @@ async function main() {
     const query = args.get('query') || DEFAULT_QUERY;
     const limit = Number(args.get('limit') || envValue('SUITOR_LINKEDIN_LIMIT', 'SUITOR_LINKEDIN_LIMIT', 10));
     await searchLinkedIn(query, limit);
+    return;
+  }
+  if (command === 'open-google') {
+    await openGoogleSession();
+    return;
+  }
+  if (command === 'diagnose-google') {
+    await diagnoseGoogleSession();
+    return;
+  }
+  if (command === 'google-search') {
+    const query = args.get('query') || DEFAULT_QUERY;
+    const limit = Number(args.get('limit') || 10);
+    await searchGoogleCareers(query, limit);
     return;
   }
   throw new Error(`Unknown browser command: ${command}`);

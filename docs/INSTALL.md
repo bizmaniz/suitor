@@ -2,12 +2,10 @@
 
 ## Prerequisites
 
-- Node.js 22.5 or newer
-- Python 3
-- Git
-- OpenAI Codex CLI or Anthropic Claude Code CLI
-
-Suitor uses Python for PDF and DOCX text extraction and for application package generation. PDF extraction requires `pypdf`; DOCX extraction requires `python-docx`, which provides the `docx` module.
+- **Node.js 22.13.0 or newer** (required for built-in `node:sqlite` and ESM dependencies)
+- **Git**
+- **At least one AI provider:** OpenAI Codex CLI (`codex`), Anthropic Claude Code CLI (`claude`), or a Cursor API key (`@cursor/sdk`)
+- **Python 3** *(optional but recommended)* with `pypdf` and `python-docx` for PDF/DOCX resume text extraction and `.docx` resume package export
 
 ## Windows
 
@@ -17,14 +15,14 @@ PowerShell:
 winget install OpenJS.NodeJS.LTS
 python --version
 python -m pip install pypdf python-docx
-git clone https://github.com/Bizmaniz/suitor.git
+git clone https://github.com/bizmaniz/suitor.git
 cd suitor
 npm install
 npm run setup
 npm start
 ```
 
-To set a temporary override:
+To set a temporary port override:
 
 ```powershell
 $env:SUITOR_PORT="8788"; npm start
@@ -32,164 +30,109 @@ $env:SUITOR_PORT="8788"; npm start
 
 ## macOS And Linux
 
-Use your package manager or `nvm` to install Node 22 or newer. With `nvm`:
-
-On Ubuntu or Debian, install Python, pip, and virtual-environment support first:
+Use your package manager or `nvm` to install Node 22.13.0 or newer. On Ubuntu or Debian, install Python and virtual-environment support if using PDF/DOCX helpers:
 
 ```bash
 sudo apt update
 sudo apt install python3 python3-pip python3-venv
 ```
 
-Create a dedicated Python environment outside the repository, activate it, and then install Suitor:
+Create a Python virtual environment outside the repository (optional), clone Suitor, and start:
 
 ```bash
 nvm install 22
 nvm use 22
-python3 --version
 mkdir -p "$HOME/.venvs"
 python3 -m venv "$HOME/.venvs/suitor"
 source "$HOME/.venvs/suitor/bin/activate"
 python3 -m pip install pypdf python-docx
-git clone https://github.com/Bizmaniz/suitor.git
+git clone https://github.com/bizmaniz/suitor.git
 cd suitor
 npm install
 npm run setup
 npm start
 ```
 
-In each new terminal, activate the environment before starting Suitor:
-
-```bash
-source "$HOME/.venvs/suitor/bin/activate"
-cd suitor
-npm start
-```
-
-To set a temporary override:
+To set a temporary port override:
 
 ```bash
 SUITOR_PORT=8788 npm start
 ```
 
-On headless Linux, do not enable LinkedIn browser scanning unless a desktop session or suitable browser display is available. API/feed providers and RSS scans work without a GUI.
-
-Install Node dependencies:
-
-```bash
-npm install
-```
+On headless Linux, keep LinkedIn browser scanning disabled unless a desktop display is available; all 34 HTTP/API/feed providers work headlessly.
 
 ## Chromium For Browser Features And Tests
 
-Core Suitor runs without Chromium. Chromium is required for LinkedIn browser sessions and searches, browser recovery on JavaScript-rendered pages, and the full regression test suite.
-
-`npm install` provides the Playwright package but does not install the separate Chromium browser. Install Chromium with:
+Core Suitor runs without Chromium. Chromium is required for LinkedIn and Google Careers browser sessions, browser recovery on JavaScript-rendered pages, and the full Playwright regression suite. Install Chromium with:
 
 ```bash
 npx playwright install chromium
 ```
 
-Playwright upgrades can require a matching browser revision. Run the Chromium install command again after upgrading Playwright if the browser is reported missing.
+Re-run `npx playwright install chromium` after upgrading Playwright if a newer browser revision is requested.
 
-## Setup
+## Setup And First Run
 
 Run:
 
 ```bash
 npm run setup
-```
-
-The setup script writes `suitor.config.json` under your user config directory and creates a profile folder. Start the app:
-
-```bash
 npm start
 ```
 
-Open `http://127.0.0.1:8787`, unlock with the generated token from `<profile root>/.suitor-runtime/local.app-token`, and start onboarding. Complete Tier 1 to unlock scanning; keep going through Tier 2 and Tier 3 when you want stronger tailoring and matching.
+Open `http://127.0.0.1:8787`, unlock with the generated token from `<profile root>/.suitor-runtime/local.app-token`, and complete the six-step onboarding wizard. Tier 1 unlocks scanning; Tier 2 unlocks Resume Studio tailoring.
 
-Use Capture for pasted application emails or roles found outside configured scanners. Learning Insights, Assessments, and Reference Library hold profile knowledge; Settings is reserved for system controls and data management.
+## AI Provider Authentication
 
-## POSIX Smoke Checklist For Maintainers
-
-Before a release, run this on macOS or Linux:
-
-```bash
-node --version
-npm ci
-npm run check:clean
-npm run test:regression
-tmp_profile="$(mktemp -d)"
-SUITOR_CONFIG_DIR="$(mktemp -d)" SUITOR_PROFILE_ROOT="$tmp_profile" SUITOR_PORT=8789 npm start
-```
-
-In another terminal:
-
-```bash
-test -f "$tmp_profile/.suitor-runtime/local.app-token"
-SUITOR_PROFILE_ROOT="$tmp_profile" npm run scan -- --dry-run --no-websearch
-```
-
-Stop the server, then remove the temporary profile directory.
-
-## CLI Authentication
-
-Codex:
+Codex CLI:
 
 ```bash
 codex --version
 codex login
 ```
 
-Claude Code:
+Claude Code CLI:
 
 ```bash
 claude --version
 claude login
 ```
 
-Suitor never asks for API keys. It launches the local CLI after you authenticate that CLI yourself.
+Cursor Agent SDK:
+
+Save your Cursor API key in Step 2 of the Onboarding Wizard or in **Settings → AI Provider & Cursor SDK** (stored in ACL-restricted `<profile root>/.suitor-runtime/provider-secrets.json`), or set `CURSOR_API_KEY` in your shell environment.
+
+## Frontend Development & Production Build
+
+`web/static/` ships pre-built from the React + TypeScript source in `web/client/`. If you edit files under `web/client/`, validate and rebuild with:
+
+```bash
+npm run react:check
+```
 
 ## Ports, Firewall, And LAN Mode
 
-Suitor defaults to `127.0.0.1:8787`, reachable only from your computer. To change the port, set `SUITOR_PORT` or edit `suitor.config.json`.
-
-LAN mode is an explicit opt-in because Suitor is a local single-user app and does not provide TLS:
-
-```bash
-SUITOR_HOST=0.0.0.0 SUITOR_ALLOW_LAN=1 npm start
-```
-
-Use LAN mode only on a trusted private network. The server prints a warning at startup, blocks private-IP URL fetches from user-controlled sources, and can enforce a host allowlist:
+Suitor defaults to `127.0.0.1:8787`. LAN mode requires explicit opt-in because Suitor does not provide TLS:
 
 ```bash
 SUITOR_HOST=0.0.0.0 SUITOR_ALLOW_LAN=1 SUITOR_ALLOWED_HOSTS="192.168.1.20:8787,suitor.local" npm start
 ```
 
-Without `SUITOR_ALLOW_LAN=1`, non-loopback binds such as `0.0.0.0` are refused. `SUITOR_PORT=0` is also refused; choose a positive port explicitly.
-
 ## Data Locations
 
-- Config: `~/.suitor/suitor.config.json` unless `SUITOR_CONFIG_DIR` is set.
-- Profile: chosen during setup.
-- Runtime: `<profile root>/.suitor-runtime/`.
-- Database: `<profile root>/.suitor-runtime/suitor.sqlite`.
-- Generated materials: `<profile root>/Applications/`.
-
-## Backup
-
-Use the app's backup action or copy the whole profile folder while Suitor is stopped. The most important file is `suitor.sqlite`, but profile Markdown, generated drafts, uploads, and browser state also live under the profile root.
+- Config: `~/.suitor/suitor.config.json` (or `SUITOR_CONFIG_DIR`)
+- Profile root: chosen during setup
+- Runtime state: `<profile root>/.suitor-runtime/`
+- SQLite database: `<profile root>/.suitor-runtime/suitor.sqlite`
+- Optional provider keys: `<profile root>/.suitor-runtime/provider-secrets.json`
+- Generated materials: `<profile root>/Applications/`
 
 ## Update
 
 ```bash
-git pull
+git pull origin main
 npm install
 npm start
 ```
 
-Database tables are created idempotently on startup.
-
-## Uninstall
-
-Stop Suitor, delete the cloned repo, then delete your config folder and profile folder if you want to remove all local data.
+SQLite migrations (up to schema v5) run idempotently on startup.

@@ -2,6 +2,8 @@
 /** @typedef {import('./_types.js').Provider} Provider */
 
 import { decodeHtmlEntities, htmlToPlainText } from './_html_text.mjs';
+import { passesIncludeExclude } from './_filters.mjs';
+import { salaryFromText } from './_compensation.mjs';
 
 function decode(value) {
   return decodeHtmlEntities(String(value || '').replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1'));
@@ -16,9 +18,26 @@ function tag(block, name) {
   return match ? decode(match[1]).trim() : '';
 }
 
+function attr(attrs = '', name = '') {
+  const match = String(attrs || '').match(new RegExp(`\\b${name}\\s*=\\s*["']([^"']+)["']`, 'i'));
+  return match ? decode(match[1]).trim() : '';
+}
+
+function firstAtomLink(block) {
+  for (const match of String(block || '').matchAll(/<link\b([^>]*)\/?>/gi)) {
+    const attrs = match[1] || '';
+    const href = attr(attrs, 'href');
+    const rel = attr(attrs, 'rel').toLowerCase();
+    if (/^https?:\/\//i.test(href) && (!rel || rel === 'alternate')) return href;
+  }
+  return '';
+}
+
 function firstUrl(block) {
   const link = tag(block, 'link');
   if (/^https?:\/\//i.test(link)) return link.trim();
+  const atomLink = firstAtomLink(block);
+  if (atomLink) return atomLink.trim();
   const guid = tag(block, 'guid');
   if (/^https?:\/\//i.test(guid)) return guid.trim();
   return '';
@@ -28,7 +47,7 @@ function splitTitle(rawTitle, fallbackCompany) {
   const title = stripTags(rawTitle);
   const colon = title.match(/^([^:]{2,80}):\s*(.+)$/);
   if (colon) return { company: colon[1].trim(), title: colon[2].trim() };
-  const dash = title.match(/^(.+?)\s+[-–—]\s+(.+)$/);
+  const dash = title.match(/^(.+?)\s+[-\u2013\u2014]\s+(.+)$/);
   if (dash && dash[1].length <= 80) return { company: dash[1].trim(), title: dash[2].trim() };
   return { company: fallbackCompany, title };
 }
@@ -59,17 +78,25 @@ export default {
     const limit = Number(entry.rss_limit || entry.limit || 12);
     const seen = new Set();
     const jobs = [];
+    const includeTerms = entry.rss_include_terms || entry.include_terms;
+    const excludeTerms = entry.rss_exclude_terms || entry.exclude_terms;
     for (const block of [...blocks, ...atomBlocks]) {
-      const url = firstUrl(block);
-      if (!url || seen.has(url)) continue;
+      const itemUrl = firstUrl(block);
+      if (!itemUrl || seen.has(itemUrl)) continue;
       const parsed = splitTitle(tag(block, 'title'), entry.name || 'RSS');
       if (!parsed.title) continue;
-      seen.add(url);
+      const location = locationFrom(block);
+      const description = stripTags(tag(block, 'description') || tag(block, 'summary') || tag(block, 'content'));
+      const compensation = salaryFromText(description);
+      if (!passesIncludeExclude([parsed.title, parsed.company, location, compensation, description].join(' '), includeTerms, excludeTerms)) continue;
+      seen.add(itemUrl);
       jobs.push({
         title: parsed.title,
-        url,
+        url: itemUrl,
         company: parsed.company || entry.name || 'RSS',
-        location: locationFrom(block),
+        location,
+        compensation,
+        description,
       });
       if (jobs.length >= limit) break;
     }

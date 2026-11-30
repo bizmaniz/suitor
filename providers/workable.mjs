@@ -2,11 +2,24 @@
 /** @typedef {import('./_types.js').Provider} Provider */
 
 function accountSlug(entry) {
-  if (entry.workable_account) return String(entry.workable_account);
-  const url = entry.careers_url || '';
-  const match = url.match(/apply\.workable\.com\/([^/?#]+)/i)
-    || url.match(/^https:\/\/([^./]+)\.workable\.com/i);
-  return match ? decodeURIComponent(match[1]) : '';
+  if (entry.workable_account) return String(entry.workable_account).trim();
+  const url = String(entry.careers_url || '').trim();
+  try {
+    const parsed = new URL(url);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return '';
+    const host = parsed.hostname.toLowerCase();
+    if (host === 'apply.workable.com') {
+      const slug = parsed.pathname.split('/').filter(Boolean)[0];
+      return slug && slug !== 'api' ? decodeURIComponent(slug) : '';
+    }
+    if (host.endsWith('.workable.com')) {
+      const sub = host.slice(0, -'.workable.com'.length);
+      return sub && !sub.includes('.') && sub !== 'www' ? decodeURIComponent(sub) : '';
+    }
+  } catch {
+    return '';
+  }
+  return '';
 }
 
 function listUrl(slug) {
@@ -27,6 +40,30 @@ function jobUrl(job, slug) {
   return '';
 }
 
+function asTerms(value) {
+  if (Array.isArray(value)) return value.map(v => String(v || '').trim().toLowerCase()).filter(Boolean);
+  if (typeof value === 'string') return value.split(',').map(v => v.trim().toLowerCase()).filter(Boolean);
+  return [];
+}
+
+function haystack(job = {}) {
+  return [
+    job.title,
+    locationText(job),
+    job.department,
+    job.function,
+    job.employment_type,
+    job.worktype,
+  ].filter(Boolean).join(' ').toLowerCase();
+}
+
+function matchesTerms(job, includeTerms, excludeTerms) {
+  const text = haystack(job);
+  if (includeTerms.length && !includeTerms.some(term => text.includes(term))) return false;
+  if (excludeTerms.length && excludeTerms.some(term => text.includes(term))) return false;
+  return true;
+}
+
 /** @type {Provider} */
 export default {
   id: 'workable',
@@ -40,6 +77,8 @@ export default {
     const slug = accountSlug(entry);
     if (!slug) throw new Error(`workable: cannot derive account slug for ${entry.name}`);
     const maxPages = Number(entry.workable_max_pages || 10);
+    const includeTerms = asTerms(entry.workable_include_terms || entry.include_terms);
+    const excludeTerms = asTerms(entry.workable_exclude_terms || entry.exclude_terms);
     const jobs = [];
     let token = null;
 
@@ -63,7 +102,7 @@ export default {
         body,
       });
       const results = Array.isArray(json?.results) ? json.results : [];
-      jobs.push(...results);
+      jobs.push(...results.filter(job => matchesTerms(job, includeTerms, excludeTerms)));
       token = json?.nextPage || json?.next_page || json?.next;
       if (!results.length || !token) break;
     }

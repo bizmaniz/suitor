@@ -6,6 +6,13 @@ const ENTITY_MAP = {
   lt: '<',
   gt: '>',
   nbsp: ' ',
+  ndash: '-',
+  mdash: '-',
+  rsquo: "'",
+  lsquo: "'",
+  rdquo: '"',
+  ldquo: '"',
+  hellip: '...',
   '#x2f': '/',
   '#x2b': '+',
 };

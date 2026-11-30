@@ -538,7 +538,7 @@ async function assertLinkedInConnectionExtrasSurvive() {
     rmSync(configDir, { recursive: true, force: true });
   }
 
-  const appJs = readFileSync(resolve(APP_ROOT, 'web', 'static', 'app.js'), 'utf-8');
+  const appJs = readFileSync(resolve(APP_ROOT, 'web', 'client', 'src', 'OnboardingWizard.tsx'), 'utf-8');
   assert.match(
     appJs,
     /\.\.\.\(cfg\.connections\?\.linkedin \|\| \{\}\)/,

@@ -1,18 +1,27 @@
 {
   "name": "suitor",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "Local-first, self-hosted job-search assistant with profile intake, scanning, tracking, and tailored draft generation.",
   "private": false,
+  "type": "module",
   "scripts": {
     "start": "node web/server.mjs",
     "setup": "node scripts/setup.mjs",
+    "react:dev": "vite --config web/client/vite.config.ts",
+    "react:build": "vite build --config web/client/vite.config.ts",
+    "react:test": "vitest run --config web/client/vitest.config.ts",
+    "react:check": "tsc --noEmit -p web/client/tsconfig.json && npm run react:test && npm run react:build",
     "check:syntax": "node scripts/check_syntax.mjs",
     "check:clean": "node scripts/check_clean.mjs && node scripts/check_sources_doc.mjs",
-    "check": "npm run check:syntax && npm run check:clean && npm run test:regression",
+    "check": "npm run react:check && npm run check:syntax && npm run check:clean && npm run test:regression",
     "check:sources": "node scripts/check_sources_doc.mjs",
     "web": "node web/server.mjs",
     "doctor": "node doctor.mjs",
     "verify": "node verify-pipeline.mjs",
+    "provider:smoke": "node scripts/provider_smoke.mjs",
+    "provider:coverage": "node scripts/provider_smoke.mjs --coverage",
+    "source:audit": "node scripts/source_tuning.mjs",
+    "audit:applications": "node scripts/audit_application_liveness.mjs",
     "normalize": "node normalize-statuses.mjs",
     "dedup": "node dedup-tracker.mjs",
     "merge": "node merge-tracker.mjs",
@@ -24,23 +33,44 @@
     "test:verification": "node scripts/regression_verified_classification.mjs",
     "test:source-quality": "node scripts/regression_scan_quality_filters.mjs",
     "test:browser-source": "node scripts/regression_browser_source.mjs",
-    "test:regression": "node scripts/regression_scan_state.mjs && node scripts/regression_verified_classification.mjs && node scripts/regression_scan_quality_filters.mjs && node scripts/regression_browser_source.mjs && node scripts/regression_app_actions.mjs && node scripts/regression_profile_guardrails.mjs && node scripts/regression_security_hardening.mjs && node scripts/regression_product_workspaces.mjs"
+    "test:regression": "node scripts/regression_scan_state.mjs && node scripts/regression_verified_classification.mjs && node scripts/regression_scan_quality_filters.mjs && node scripts/regression_browser_source.mjs && node scripts/regression_app_actions.mjs && node scripts/regression_profile_guardrails.mjs && node scripts/regression_security_hardening.mjs && node scripts/regression_product_workspaces.mjs && node scripts/regression_provider_adapters.mjs && node scripts/regression_compensation_filter.mjs && node scripts/regression_provider_secrets.mjs && node scripts/regression_llm_providers.mjs && node scripts/regression_job_board_add_jd.mjs && node scripts/regression_lanes_targets_notes.mjs && node scripts/regression_learning_and_tuning.mjs"
   },
   "keywords": [
     "ai",
     "job-search",
     "claude-code",
+    "codex",
+    "cursor",
     "career",
     "automation"
   ],
   "author": "Bizmaniz",
   "license": "MIT",
   "engines": {
-    "node": ">=22.5.0"
+    "node": ">=22.13.0"
+  },
+  "overrides": {
+    "undici": "^6.27.0"
   },
   "dependencies": {
-    "dotenv": "17.4.2",
-    "js-yaml": "4.3.1",
-    "playwright": "1.60.0"
+    "@cursor/sdk": "^1.0.28",
+    "dotenv": "^18.0.2",
+    "js-yaml": "^5.4.2",
+    "lucide-react": "^1.31.0",
+    "playwright": "^1.63.0",
+    "react": "^19.1.1",
+    "react-dom": "^19.1.1"
+  },
+  "devDependencies": {
+    "@testing-library/jest-dom": "^6.8.0",
+    "@testing-library/react": "^16.3.0",
+    "@types/node": "^24.0.0",
+    "@types/react": "^19.2.18",
+    "@types/react-dom": "^19.2.4",
+    "@vitejs/plugin-react": "^6.0.5",
+    "jsdom": "^26.1.0",
+    "typescript": "^5.9.2",
+    "vite": "^8.2.1",
+    "vitest": "^4.1.10"
   }
 }

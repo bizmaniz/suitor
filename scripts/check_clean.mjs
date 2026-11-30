@@ -1,12 +1,12 @@
 #!/usr/bin/env node
 
-import { existsSync, readdirSync, readFileSync, statSync } from 'fs';
+import { existsSync, readdirSync, readFileSync } from 'fs';
 import { join, relative } from 'path';
 
 const ROOT = process.cwd();
 const SKIP_DIRS = new Set(['.git', 'node_modules', '_source-readonly', '.suitor-runtime', '.suitor-profile']);
 const SKIP_FILES = new Set(['PLAN.md', 'PUBLISH.md']);
-const TEXT_EXT = /\.(mjs|js|cjs|json|md|yml|yaml|html|css|py|txt|example|gitignore)$/i;
+const TEXT_EXT = /\.(mjs|js|cjs|ts|tsx|jsx|json|md|yml|yaml|html|css|py|txt|svg|map|example|gitignore)$/i;
 const re = (parts, flags = 'i') => new RegExp(parts.join(''), flags);
 const forbidden = [
   re(['Nu', 'nes']),
@@ -18,12 +18,25 @@ const forbidden = [
   re(['be', 'n\\.nu', 'nes']),
   re(['kim', 'berly\\.nu', 'nes']),
   re(['D:\\\\Auto', 'mation Projects']),
+  re(['D:/Auto', 'mation Projects']),
   re(['\\bJOB', 'HUNTHQ\\b']),
   re(['\\bCARE', 'EROS\\b']),
   re(['\\bJob', 'HuntHQ\\b']),
   re(['\\bCareer', 'OS\\b']),
   re(['\\bKI', 'M_[A-Z0-9_]+\\b'], ''),
+  re(['\\bIS_K', 'IM\\b'], ''),
+  re(['appliesB', 'enCaliforniaFloor']),
+  re(['Hope In', 'dustrial']),
+  re(['Salesforce-to-', 'HubSpot']),
+  re(['Salesforce col', 'laboration framing']),
+  re(['Heartland ', 'Dental']),
+  re(['Bright', 'Spring']),
+  re(['Sonder', 'Mind']),
+  re(['Discovery Be', 'havioral']),
+  re(['Alpha', 'retta']),
   new RegExp(`x-${'ki'}m-app-token`, 'i'),
+  re(['x-jobhunt', 'hq-app-token']),
+  re(['jobhunt', 'hqToken']),
 ];
 const secretLike = [
   /sk-[A-Za-z0-9_-]{20,}/,
@@ -49,7 +62,6 @@ const failures = [];
 for (const file of walk(ROOT)) {
   const rel = relative(ROOT, file).replace(/\\/g, '/');
   if (rel === '.env' || rel.endsWith('/.env')) failures.push(`${rel}: .env must not be shipped`);
-  if (statSync(file).size > 2_000_000) continue;
   const text = readFileSync(file, 'utf-8');
   for (const pattern of forbidden) {
     if (pattern.test(text)) failures.push(`${rel}: forbidden PII/product legacy pattern ${pattern}`);
@@ -92,20 +104,25 @@ if (/\bhtmlDecode\s*\(/.test(builtin) && !/const htmlDecode\s*=/.test(builtin)) 
 }
 
 const unlockHtml = readRel('web/static/index.html');
-if (unlockHtml.includes(`home-${'LAN'}`)) {
-  failures.push('web/static/index.html: unlock dialog still mentions a home-LAN password');
+const reactAppSource = readRel('web/client/src/App.tsx');
+const combinedUiSource = `${unlockHtml}\n${reactAppSource}`;
+if (combinedUiSource.includes(`home-${'LAN'}`)) {
+  failures.push('UI source still mentions a home-LAN password');
 }
-if (unlockHtml.includes('id="loginDialog"') && !unlockHtml.includes('local.app-token')) {
-  failures.push('web/static/index.html: unlock dialog should point at the local.app-token file');
+if ((unlockHtml.includes('id="loginDialog"') || reactAppSource) && !combinedUiSource.includes('local.app-token')) {
+  failures.push('Unlock UI should point at the local.app-token file');
 }
 
-const css = readRel('web/static/styles.css');
+const cssPath = existsSync(join(ROOT, 'web/client/src/react-shell.css'))
+  ? 'web/client/src/react-shell.css'
+  : 'web/static/styles.css';
+const css = readRel(cssPath);
 const aliasNames = ['--surface', '--border', '--text', '--panel-strong', '--accent-border'];
 for (const selector of [':root', 'body.dark']) {
   const block = themeBlock(css, selector);
   for (const name of aliasNames) {
     if (!block.includes(`${name}:`)) {
-      failures.push(`web/static/styles.css: ${selector} is missing theme alias ${name}`);
+      failures.push(`${cssPath}: ${selector} is missing theme alias ${name}`);
     }
   }
 }

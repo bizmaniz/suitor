@@ -1,13 +1,49 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'fs';
 import { homedir } from 'os';
-import { delimiter } from 'path';
+import { delimiter, dirname, resolve } from 'path';
 import { spawnSync } from 'child_process';
-import { dirname, resolve } from 'path';
 import { fileURLToPath } from 'url';
 
 const APP_ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)));
 const DEFAULT_CONFIG_DIR = resolve(process.env.SUITOR_CONFIG_DIR || process.env.XDG_CONFIG_HOME || resolve(homedir(), '.suitor'));
 const CONFIG_PATH = resolve(DEFAULT_CONFIG_DIR, 'suitor.config.json');
+
+export const ALL_PROVIDER_DEFAULTS = Object.freeze({
+  adzuna: false,
+  apple: true,
+  ashby: true,
+  avature: true,
+  bamboohr: true,
+  breezy: true,
+  builtin: true,
+  chiefofstaffjob: false,
+  comeet: true,
+  consider: true,
+  cosnetwork: false,
+  getro: true,
+  google: true,
+  greenhouse: true,
+  healthtechnerds: false,
+  himalayas: true,
+  jboard: false,
+  jobboardly: false,
+  lever: true,
+  muse: true,
+  niceboard: false,
+  paylocity: true,
+  personio: true,
+  pinpoint: true,
+  recruitee: true,
+  rippling: true,
+  rockhealth: false,
+  rss: true,
+  sage: false,
+  smartrecruiters: true,
+  websearch: false,
+  workable: true,
+  workday: true,
+  ycombinator: true,
+});
 
 function readJson(path, fallback = {}) {
   if (!existsSync(path)) return fallback;
@@ -46,6 +82,7 @@ function initialConfig() {
   ));
   const candidateName = env('SUITOR_CANDIDATE_NAME', fileConfig.candidateName || fileConfig.profile?.basics?.preferredName || 'Candidate');
   const first = env('SUITOR_CANDIDATE_FIRST', fileConfig.candidateFirst || String(candidateName).split(/\s+/)[0] || 'Candidate');
+  const existingConnections = fileConfig.connections || {};
   return {
     appRoot: APP_ROOT,
     configDir: DEFAULT_CONFIG_DIR,
@@ -72,13 +109,22 @@ function initialConfig() {
     locationSummary: env('SUITOR_LOCATION_SUMMARY', fileConfig.locationSummary || 'Locations not set yet'),
     llm: {
       provider: env('SUITOR_LLM_PROVIDER', fileConfig.llm?.provider || 'openai'),
+      model: env('SUITOR_LLM_MODEL', fileConfig.llm?.model || ''),
+      cursorModel: env('SUITOR_CURSOR_MODEL', fileConfig.llm?.cursorModel || ''),
       codexBin: env('SUITOR_CODEX_BIN', fileConfig.llm?.codexBin || ''),
       claudeBin: env('SUITOR_CLAUDE_BIN', fileConfig.llm?.claudeBin || ''),
       permissionMode: env('SUITOR_CLAUDE_PERMISSION_MODE', fileConfig.llm?.permissionMode || 'default'),
     },
     profile: fileConfig.profile || {},
     intake: fileConfig.intake || defaultIntakeState(),
-    connections: fileConfig.connections || defaultConnections(),
+    connections: {
+      ...defaultConnections(),
+      ...existingConnections,
+      providers: {
+        ...ALL_PROVIDER_DEFAULTS,
+        ...(existingConnections.providers || {}),
+      },
+    },
   };
 }
 
@@ -87,23 +133,11 @@ function initials(name) {
   return (letters || 'C').toUpperCase();
 }
 
-function defaultConnections() {
+export function defaultConnections() {
   return {
     database: { enabled: true },
     linkedin: { enabled: false },
-    providers: {
-      greenhouse: true,
-      lever: true,
-      ashby: true,
-      smartrecruiters: true,
-      workable: true,
-      workday: true,
-      muse: true,
-      builtin: true,
-      rss: true,
-      adzuna: false,
-      websearch: false,
-    },
+    providers: { ...ALL_PROVIDER_DEFAULTS },
     rssFeeds: [],
     targetCompanies: [],
   };
@@ -150,6 +184,10 @@ function stripRuntime(value) {
   delete clone.appRoot;
   delete clone.configDir;
   delete clone.configPath;
+  if (clone.llm && typeof clone.llm === 'object') {
+    delete clone.llm.apiKey;
+    delete clone.llm.cursorApiKey;
+  }
   return clone;
 }
 

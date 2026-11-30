@@ -57,20 +57,28 @@ writeFileSync(resolve(configDir, 'suitor.config.json'), JSON.stringify({
   connections: { providers: {}, rssFeeds: [], targetCompanies: [] },
 }, null, 2), 'utf8');
 
-const indexHtml = readFileSync(resolve(APP_ROOT, 'web', 'static', 'index.html'), 'utf8');
+const appTsx = readFileSync(resolve(APP_ROOT, 'web', 'client', 'src', 'App.tsx'), 'utf8');
+const knowledgeTsx = readFileSync(resolve(APP_ROOT, 'web', 'client', 'src', 'WorkspacesKnowledgeSystem.tsx'), 'utf8');
 const serverSource = readFileSync(resolve(APP_ROOT, 'web', 'server.mjs'), 'utf8');
 const rootPortals = readFileSync(resolve(APP_ROOT, 'portals.yml'), 'utf8');
 assert.match(serverSource, /roleFit = profileAxisScore\(text, context\.role, 25\)/, 'local fallback should use the profile scoring model');
 assert.match(serverSource, /manualMatches\.length[\s\S]+manual_review/, 'manual-review criteria should route to a manual decision');
-assert.doesNotMatch(serverSource, /soft_floor_base_|hard_floor_base_|Salesforce-to-HubSpot|Hope Industrial/i, 'shared server code should not contain profile-specific scoring or resume history');
+const legacyForbidden = new RegExp([
+  'soft_floor_base_',
+  'hard_floor_base_',
+  ['Salesforce-to-', 'HubSpot'].join(''),
+  ['Hope ', 'Industrial'].join(''),
+].join('|'), 'i');
+assert.doesNotMatch(serverSource, legacyForbidden, 'shared server code should not contain profile-specific scoring or resume history');
 assert.match(rootPortals, /tracked_companies:\s*\[\]/, 'checked-in portal config should not ship target companies');
 assert.match(rootPortals, /search_queries:\s*\[\]/, 'checked-in portal config should not ship profile-specific searches');
-for (const view of ['applications', 'scans', 'capture', 'resume', 'learning', 'assessments', 'reference', 'settings']) {
-  assert.match(indexHtml, new RegExp(`data-view="${view}"`), `${view} should be present in primary navigation`);
-  assert.equal((indexHtml.match(new RegExp(`id="${view}View"`, 'g')) || []).length, 1, `${view} should have one workspace`);
+
+const allViews = ['board', 'applications', 'scans', 'capture', 'resume', 'learning', 'assessments', 'reference', 'settings'];
+for (const view of allViews) {
+  assert.match(appTsx, new RegExp(`key:\\s*'${view}'`), `${view} should be registered in React primary navigation`);
 }
-const settingsHtml = indexHtml.slice(indexHtml.indexOf('id="settingsView"'), indexHtml.indexOf('</main>'));
-assert.doesNotMatch(settingsHtml, /Email Import|Workplace Assessments|Reference Docs/, 'Settings should contain system controls, not knowledge or capture workspaces');
+const settingsSource = knowledgeTsx.slice(knowledgeTsx.indexOf('export function SettingsView'));
+assert.doesNotMatch(settingsSource, /Email Import|Workplace Assessments|Reference Docs/, 'Settings should contain system controls, not knowledge or capture workspaces');
 
 const server = spawn(process.execPath, ['web/server.mjs'], {
   cwd: APP_ROOT,
@@ -178,7 +186,7 @@ try {
       assert.doesNotMatch(await page.locator('#learningSources').innerText(), /Unknown/, 'named learning sources should not render as Unknown');
     }
 
-    for (const view of ['applications', 'scans', 'capture', 'resume', 'learning', 'assessments', 'reference', 'settings']) {
+    for (const view of allViews) {
       await page.click(`[data-view="${view}"]`);
       await page.waitForSelector(`#${view}View.active`);
       const layout = await page.evaluate(() => ({
@@ -190,7 +198,7 @@ try {
       assert(layout.bodyWidth <= layout.viewport + 1, `${viewport.name}/${view} body should not overflow horizontally: ${JSON.stringify(layout)}`);
     }
     if (viewport.name === 'desktop' && process.env.SUITOR_WORKSPACE_SCREENSHOT) {
-      await page.click('[data-view="capture"]');
+      await page.click('[data-view="board"]');
       await page.screenshot({ path: resolve(process.env.SUITOR_WORKSPACE_SCREENSHOT), fullPage: true });
     }
     await context.close();
@@ -205,7 +213,7 @@ try {
   assert.equal(removed.body.captures.length, 0);
 
   const db = new DatabaseSync(resolve(runtimeRoot, 'suitor.sqlite'), { readOnly: true });
-  assert.equal(db.prepare("SELECT value FROM meta WHERE key = 'schema_version'").get().value, '3');
+  assert.equal(db.prepare("SELECT value FROM meta WHERE key = 'schema_version'").get().value, '5');
   const captureRow = db.prepare('SELECT deleted_at FROM captures WHERE id = ?').get(captureId);
   assert(captureRow.deleted_at, 'removed captures should remain as soft-deleted profile-local rows');
   db.close();
