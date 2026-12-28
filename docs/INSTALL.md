@@ -9,12 +9,22 @@
 
 ## Windows
 
-PowerShell:
+Install Node.js from PowerShell if needed, then reopen PowerShell so it can find npm.
 
 ```powershell
 winget install OpenJS.NodeJS.LTS
+```
+
+For document features, install [Python 3](https://www.python.org/downloads/) with Python on PATH and run these commands.
+
+```powershell
 python --version
 python -m pip install pypdf python-docx
+```
+
+Install and start Suitor.
+
+```powershell
 git clone https://github.com/bizmaniz/suitor.git
 cd suitor
 npm install
@@ -37,15 +47,18 @@ sudo apt update
 sudo apt install python3 python3-pip python3-venv
 ```
 
-Create a Python virtual environment outside the repository (optional), clone Suitor, and start:
+If you use nvm, run `nvm install 22` and `nvm use 22`. For document features, create a Python virtual environment outside the repository.
 
 ```bash
-nvm install 22
-nvm use 22
 mkdir -p "$HOME/.venvs"
 python3 -m venv "$HOME/.venvs/suitor"
 source "$HOME/.venvs/suitor/bin/activate"
 python3 -m pip install pypdf python-docx
+```
+
+Install and start Suitor in the same terminal.
+
+```bash
 git clone https://github.com/bizmaniz/suitor.git
 cd suitor
 npm install
@@ -63,7 +76,7 @@ On headless Linux, keep LinkedIn browser scanning disabled unless a desktop disp
 
 ## Chromium For Browser Features And Tests
 
-Core Suitor runs without Chromium. Chromium is required for LinkedIn and Google Careers browser sessions, browser recovery on JavaScript-rendered pages, and the full Playwright regression suite. Install Chromium with:
+Core Suitor runs without Chromium. LinkedIn and Google Careers browser sessions and searches, browser recovery on JavaScript-rendered pages and the full regression suite require it. `npm install` provides the Playwright package. Install the browser separately from the Suitor folder in a second terminal.
 
 ```bash
 npx playwright install chromium
@@ -73,32 +86,41 @@ Re-run `npx playwright install chromium` after upgrading Playwright if a newer b
 
 ## Setup And First Run
 
-Run:
+Leave the server running. Open the URL printed by `npm start` (usually `http://127.0.0.1:8787`). The **Token file** line points to the file containing your private unlock token. [Find your token](TROUBLESHOOTING.md#cannot-unlock) and paste its contents into the unlock dialog.
+
+Complete the wizard once. Tier 1 unlocks scanning and Tier 2 unlocks tailoring. [Run your first scan](../README.md#your-first-scan).
+
+## Restart
+
+After a reboot, open a terminal in the Suitor folder containing `package.json`. If you followed the macOS or Linux Python steps above, run `source "$HOME/.venvs/suitor/bin/activate"` in that terminal first.
 
 ```bash
-npm run setup
 npm start
 ```
 
-Open `http://127.0.0.1:8787`, unlock with the generated token from `<profile root>/.suitor-runtime/local.app-token`, and complete the six-step onboarding wizard. Tier 1 unlocks scanning; Tier 2 unlocks Resume Studio tailoring.
+Leave that terminal open while using Suitor. Stop the server with Ctrl+C. Run `npm run setup` again only if you intend to reconfigure the installation.
 
 ## AI Provider Authentication
 
-Codex CLI:
+Choose one provider. Suitor uses the credentials available to that provider. A subscription login can use your plan allowance. API billing and paid extra usage may incur additional charges. Check the active sign-in and your provider's usage settings before running a large scan.
+
+**[Codex CLI](https://developers.openai.com/codex/auth/)** supports account sign-in and API keys. Check which mode is active after signing in.
 
 ```bash
 codex --version
 codex login
+codex login status
 ```
 
-Claude Code CLI:
+**[Claude Code](https://code.claude.com/docs/en/costs)** supports subscription and API billing. Check the [authentication status](https://code.claude.com/docs/en/cli-reference) in the same shell you use for Suitor.
 
 ```bash
 claude --version
-claude login
+claude auth login
+claude auth status
 ```
 
-Cursor Agent SDK:
+**Cursor Agent SDK** uses a Cursor API key. Check usage in your Cursor account. You can skip both CLI setups.
 
 Save your Cursor API key in Step 2 of the Onboarding Wizard or in **Settings → AI Provider & Cursor SDK** (stored in ACL-restricted `<profile root>/.suitor-runtime/provider-secrets.json`), or set `CURSOR_API_KEY` in your shell environment.
 
@@ -129,8 +151,10 @@ SUITOR_HOST=0.0.0.0 SUITOR_ALLOW_LAN=1 SUITOR_ALLOWED_HOSTS="192.168.1.20:8787,s
 
 ## Update
 
+In Settings, choose **Create SQLite Backup** before updating. Stop the server, then run the following from a checkout on `main`. Reactivate your Python environment first if applicable.
+
 ```bash
-git pull origin main
+git pull --ff-only origin main
 npm install
 npm start
 ```

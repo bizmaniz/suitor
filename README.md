@@ -5,38 +5,21 @@
 [![CodeQL](https://img.shields.io/github/actions/workflow/status/bizmaniz/suitor/codeql.yml?label=CodeQL)](https://github.com/bizmaniz/suitor/actions/workflows/codeql.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-Suitor is a local-first job-search assistant. It helps you build a candidate profile, scan 34 job sources, score full job descriptions against your constraints, draft tailored application materials, and track applications, timelines, interviews, and offers in a local SQLite database.
+Suitor helps you decide which jobs are worth applying for. Describe the work you want, set your salary floor and location preferences, then compare openings against your experience. You can also paste a job description, draft a tailored resume and track what happens after you apply.
 
-Suitor runs on your machine. There is no hosted Suitor service, no telemetry, and no account with us. Your assistant runs through your own OpenAI Codex CLI (`codex`), Anthropic Claude Code CLI (`claude`), or Cursor Agent SDK (`@cursor/sdk`).
+Your files and application history live on your computer. You choose the AI provider and submit each application yourself. [See how data and billing work](#ai-costs-and-privacy).
 
-## Highlights
+![Job Board comparing four roles by score, salary, location and next action](docs/assets/job-board.png)
 
-- **Unified React + TypeScript interface** covering first-run onboarding and all nine Work, Knowledge, and System workspaces.
-- **34 job-discovery providers** across ATS boards (Greenhouse, Ashby, Lever, Workday, Rippling, SmartRecruiters, Workable, Personio, Pinpoint, Recruitee, Comeet, BambooHR, Breezy, Paylocity, Avature, Sage), curated job boards (Built In, Himalayas, Y Combinator, The Muse, Rock Health, Getro, Niceboard, JobBoardly, JBoard, Consider, Chief of Staff Network, Health Tech Nerds), direct Apple & Google Careers adapters, Adzuna API, RSS feeds, and web-search fallback.
-- **Durable Job Board & Add JD queue** backed by SQLite (schema v5) with background JD scoring, retry controls, and cross-scan deduplication.
-- **Multi-lane LinkedIn & Google Careers browser sessions** with manual login, per-lane quotas, SDUI card harvesting, and safe profile-local process cancellation.
-- **Resume Studio ("Tailor for This JD")** with canonical master resume management, multi-provider AI tailoring, factual guardrails, and optional DOCX export.
-- **Identity-keyed Application Notes & Timelines** plus `.ics` interview calendar export, 21-day mature cohort conversion analytics, and one-click Source Audits.
-- **Localhost-only defaults**, profile isolation, ACL-restricted secret storage, authenticated requests, and zero automatic job submissions.
+[Install Suitor](#quickstart) · [Run your first scan](#your-first-scan) · [See the walkthrough](#screenshots) · [Latest release](https://github.com/bizmaniz/suitor/releases/latest)
 
 ## Quickstart
 
-Requirements:
+Install [Node.js 22.13.0 or newer](https://nodejs.org/en/download) and [Git](https://git-scm.com/downloads). For AI features, choose [Codex CLI, Claude Code or a Cursor API key](docs/INSTALL.md#ai-provider-authentication). Open a new terminal and check that both `node --version` and `npm --version` print version numbers.
 
-- [Node.js 22.13.0 or newer](https://nodejs.org/en/download) (required for built-in `node:sqlite` and modern ESM packages)
-- Git
-- At least one AI backend: OpenAI Codex CLI (`codex`), Anthropic Claude Code CLI (`claude`), or a Cursor API key
+Run these commands in PowerShell, macOS Terminal or a Linux shell. Choose a folder for your profile during setup.
 
-Confirm Node and npm are available before cloning:
-
-```bash
-node --version
-npm --version
-```
-
-Windows PowerShell:
-
-```powershell
+```sh
 git clone https://github.com/bizmaniz/suitor.git
 cd suitor
 npm install
@@ -44,73 +27,73 @@ npm run setup
 npm start
 ```
 
-macOS or Linux:
+Leave the terminal open. Open the address it prints (normally [http://127.0.0.1:8787](http://127.0.0.1:8787)). Find **Token file** in the same terminal, open that file and paste its contents into **Unlock Suitor**. Keep the token private. [Trouble finding it?](docs/TROUBLESHOOTING.md#cannot-unlock)
 
-```bash
-git clone https://github.com/bizmaniz/suitor.git
-cd suitor
-npm install
-npm run setup
-npm start
-```
+### Optional tools
 
-Open [http://127.0.0.1:8787](http://127.0.0.1:8787), unlock with the token in `<profile root>/.suitor-runtime/local.app-token`, and complete the onboarding wizard.
+- **Chromium** is required for LinkedIn and Google Careers browser sessions and searches, recovery of JavaScript-rendered pages and the full regression suite. Core Suitor runs without it. `npm install` adds Playwright separately from the browser. Run `npx playwright install chromium` from the project folder before using these features. You may need to repeat it after a Playwright upgrade.
+- **Python 3** with `pypdf` and `python-docx` enables PDF and DOCX extraction and Word document generation. See the [platform instructions](docs/INSTALL.md).
 
-Core Suitor runs without a Playwright browser. Chromium is required for LinkedIn and Google Careers browser sessions, browser recovery on JavaScript-rendered pages, and the full regression suite. Install Chromium with:
+## Your first scan
 
-```bash
-npx playwright install chromium
-```
+1. In **Candidate Profile**, answer the four Tier 1 questions about your background, target roles, location and compensation. You can return later to add evidence and writing preferences for tailoring.
+2. In **Connections**, add a target company and its public job board. For example, enter `Stripe | https://boards.greenhouse.io/stripe` on one line. You can also add an RSS feed. Finish the wizard.
+3. Open **Scans** and choose **Quick Scan** to check your sources. **Run Verified Scan** retrieves shortlisted postings, checks whether they are live and scores them against your profile.
+4. Compare results on the **Job Board**. Already have a posting? Choose **Add JD to Score** and paste its full job description.
 
-Optional Python 3 packages (`pypdf` and `python-docx`) enable PDF/DOCX text extraction and tailored `.docx` resume exports. See [docs/INSTALL.md](docs/INSTALL.md) for platform instructions.
+Suitor supports [34 providers](docs/SOURCES.md). Your configured companies, feeds, credentials and filters determine which postings it can find. A completed scan can return zero new roles. [Check your sources and filters](docs/TROUBLESHOOTING.md#empty-scan-results) before changing your preferences.
 
-## Latest Release
+## Restart or update
 
-**[Suitor v1.2.0](https://github.com/bizmaniz/suitor/releases/tag/v1.2.0)** introduces the unified React + TypeScript frontend, expands discovery from 9 to **34 job providers**, adds **Cursor Agent SDK** support alongside Codex and Claude Code, ships the **Job Board + Add JD** background scoring queue (SQLite schema v5), adds multi-lane LinkedIn search, structured target-company ATS board classification, identity-keyed application notes & timelines, and 21-day cohort conversion analytics with Source Audits.
+After a shutdown, open a terminal in the folder containing Suitor's `package.json` and run `npm start`. If you use a Python virtual environment, [reactivate it first](docs/INSTALL.md#restart). Your saved profile loads automatically. Press Ctrl+C in the server terminal to stop Suitor.
 
-To upgrade an existing checkout:
+To update a Git checkout on `main`, back up your database in Settings, stop Suitor and run these commands in the same folder.
 
-```bash
-git pull origin main
+```sh
+git pull --ff-only origin main
 npm install
 npm start
 ```
-
-Existing profiles migrate automatically from earlier SQLite schemas to v5 on startup. Back up your profile database from Settings before upgrading.
 
 ## Screenshots
 
-![Suitor onboarding wizard](docs/assets/onboarding-wizard.png)
+These examples use fictional data. Open a screenshot to see it at full size.
 
-![Suitor dashboard](docs/assets/dashboard.png)
+| Find and evaluate | Prepare and track |
+| --- | --- |
+| [![Guided interview about measurable results](docs/assets/onboarding-wizard.png)](docs/assets/onboarding-wizard.png) **Guided interview** | [![Master resume beside a job description](docs/assets/resume-studio.png)](docs/assets/resume-studio.png) **Resume Studio** |
+| [![Verified shortlist with live roles and scores](docs/assets/verified-scan.png)](docs/assets/verified-scan.png) **Verified scan** | [![Applications grouped by hiring stage](docs/assets/dashboard.png)](docs/assets/dashboard.png) **Applications** |
 
-## First Run
+![Learning Insights showing interviews, offers and response rates by source](docs/assets/learning.png)
 
-The six-step onboarding wizard walks through:
+<details>
+<summary>Watch the workflow from verified scan to application outcomes</summary>
 
-1. **Environment check** for Node 22.13+, Codex CLI, Claude Code CLI, and Cursor SDK configuration.
-2. **AI Provider choice:** ChatGPT via Codex CLI, Claude via Claude Code CLI, or Cursor Agent SDK (with local heuristic fallback and no cross-vendor data sharing).
-3. **Identity:** Candidate display name and assistant name.
-4. **Candidate Search Profile:** Structured form or guided interview capturing baseline facts, target roles, location, compensation floor/target, verified proof, and dealbreakers.
-5. **Discovery Sources:** Multi-lane LinkedIn queries (`;` separated), target companies with optional direct ATS board URLs, and custom RSS feeds.
-6. **Launch:** Writes `Candidate Search Profile.md`, `Candidate Search Profile.json`, `Job Scan Prompt.md`, `Intake Status.md`, and `portals.yml` inside your profile folder.
+![A tour of Scans, Job Board, Resume Studio, Applications and Learning](docs/assets/walkthrough.gif)
+
+</details>
 
 ## Workspaces
 
-Suitor organizes daily execution, profile knowledge, and system controls into nine focused views:
+- **Applications** tracks interviews, offers and follow-ups. Add notes to a timeline or export interviews to your calendar.
+- **Capture** saves opportunities from referrals, recruiter messages and pasted application emails.
+- **Resume Studio** uses your master resume and the job description to prepare a draft for review.
+- **Learning** shows which sources lead to interviews and which applications have gone unanswered for 21 days.
+- **Assessments** and **Reference** keep supporting documents together. Use **Settings** to change providers, adjust sources, create backups and export your data.
 
-- **Work:** Applications (with Notes & Timeline drawer), Job Board (with Add JD background scoring), Scans (Quick Scan, Verified Scan, Search Lanes, LinkedIn & Google Careers browser activity), Capture (manual roles & pasted application emails), and Resume Studio.
-- **Knowledge:** Learning Insights (21-day cohort conversion & Source Audit), Assessments, and Reference Docs.
-- **System:** Settings (AI provider & Cursor key, Adzuna credentials, structured target companies, 34 provider toggles, Light/Dark theme, backups, and JSON/CSV exports).
+See the [workspace guide](docs/WORKSPACES.md) for all nine views.
 
-## Security And Your Data
+## AI costs and privacy
 
-- **Local-only:** Profile Markdown, resumes, scans, generated drafts, browser state, and SQLite database stay inside your local profile root.
-- **Localhost by default:** Binds to `127.0.0.1`. Non-loopback binding requires both `SUITOR_HOST` and `SUITOR_ALLOW_LAN=1`.
-- **Isolated optional API keys:** Codex and Claude use your local CLI login. Optional Cursor and Adzuna keys are stored outside config in `<profile root>/.suitor-runtime/provider-secrets.json` with owner-only permissions (`0600` on POSIX, current-user Modify ACL on Windows) and stripped from unrelated child processes.
-- **No stored LinkedIn password & no auto-apply:** LinkedIn uses a real profile-local browser session with manual login, and Suitor never submits applications on your behalf.
+Suitor runs locally without a hosted Suitor account or telemetry. Your profile, resumes, scan reports, drafts and SQLite database are stored in your profile folder.
 
-Read [docs/SCANNING_SAFELY.md](docs/SCANNING_SAFELY.md) before using browser-based sources.
+- **AI usage** depends on how you sign in. Codex and Claude Code can use an eligible subscription, subject to plan limits. API credentials or enabled extra usage can incur separate charges. Cursor uses your Cursor API key. [Check your sign-in and billing settings](docs/INSTALL.md#ai-provider-authentication).
+- **AI requests** can send messages, profile details, job descriptions and resume excerpts to your selected provider for chat, scoring and tailoring. Review sensitive material before using these features.
+- **Searches** contact job sites and configured services. LinkedIn uses manual sign-in and a local browser session. Suitor never submits applications for you.
+- **Network access** defaults to your own computer. [LAN mode](docs/INSTALL.md#ports-firewall-and-lan-mode) requires explicit opt-in and a trusted network.
+- **Saved Cursor and Adzuna keys** live in a restricted file under your profile's runtime directory. Keep that directory private.
+
+Read [Scanning safely](docs/SCANNING_SAFELY.md) before using browser-based sources.
 
 ## Documentation
 
