@@ -2,13 +2,18 @@
 
 ## Wrong Node Version
 
-Suitor needs Node 22.5 or newer because it uses `node:sqlite`.
+Suitor requires Node.js 22.13.0 or newer. Check both Node and npm in the terminal where you start Suitor.
 
 ```bash
 node --version
+npm --version
 ```
 
-Install a newer Node, then rerun `npm install`.
+If either command is missing, install [Node.js](https://nodejs.org/en/download), reopen the terminal and check again.
+
+## npm Cannot Find package.json or a Package
+
+If npm reports `ENOENT` for `package.json`, open the folder containing the cloned Suitor repository in your terminal. Check that `package.json` and `web` are both present. If a scan reports `ERR_MODULE_NOT_FOUND`, stop the server and run `npm install` followed by `npm start` from that same folder.
 
 ## Python Is Not Available
 
@@ -65,18 +70,16 @@ codex --version
 claude --version
 ```
 
-You need one of them. If installed somewhere unusual, set `SUITOR_CODEX_BIN` or `SUITOR_CLAUDE_BIN`.
+Only the command for your selected CLI needs to work. If installed somewhere unusual, set `SUITOR_CODEX_BIN` or `SUITOR_CLAUDE_BIN`. Cursor users can skip both commands and [configure their Cursor API key](INSTALL.md#ai-provider-authentication).
 
 ## CLI Login Probe Fails
 
-Run the CLI login command directly:
+Check the selected provider from the terminal where you start Suitor.
 
-```bash
-codex login
-claude login
-```
+- For Codex, run `codex login status`. To sign in, run `codex login`.
+- For Claude Code, run `claude auth status`. To sign in, run `claude auth login`.
 
-Then restart Suitor.
+Restart Suitor after signing in. Avoid sharing authentication output or keys in screenshots.
 
 ## Port In Use
 
@@ -94,17 +97,31 @@ $env:SUITOR_PORT="8788"; npm start
 
 ## Cannot Unlock
 
-Read the token file:
+Look for **Token file** in the terminal running Suitor. Open that exact path in a text editor. If you accepted the setup defaults, you can open it from a second terminal with the command for your system.
 
-```bash
-cat "<profile root>/.suitor-runtime/local.app-token"
+Windows PowerShell
+
+```powershell
+notepad "$HOME\Suitor Profile\.suitor-runtime\local.app-token"
 ```
 
-Use that value in the unlock dialog.
+macOS
+
+```bash
+open -t "$HOME/Suitor Profile/.suitor-runtime/local.app-token"
+```
+
+Linux
+
+```bash
+xdg-open "$HOME/Suitor Profile/.suitor-runtime/local.app-token"
+```
+
+Paste only the file contents into **Unlock Suitor**. Keep this token private. A custom profile location or person key changes the path.
 
 ## Playwright Browser Missing
 
-Core Suitor can run without Chromium. Chromium is required for LinkedIn browser sessions and searches, browser recovery on JavaScript-rendered pages, and the full regression test suite.
+Core Suitor can run without Chromium. Chromium is required for LinkedIn and Google Careers browser sessions and searches, browser recovery on JavaScript-rendered pages, and the full regression test suite.
 
 `npm install` installs the Playwright package but not the separate Chromium browser. Install Chromium with:
 
@@ -116,11 +133,10 @@ If this error appears after a Playwright upgrade, run the command again so the i
 
 ## Empty Scan Results
 
-- Finish Tier 1 onboarding.
-- Check `docs/SOURCES.md`.
-- Confirm `<profile root>/portals.yml` exists.
-- Add RSS feeds or target companies in the wizard.
-- Keep web search disabled unless you need it.
+1. Finish Tier 1 onboarding. Check that `portals.yml` exists in the profile folder printed at startup.
+2. In **Settings**, check **Target Companies & Direct ATS Boards**. Add an employer's public job board URL or a feed and enable its [provider](SOURCES.md). An enabled provider alone does not specify which companies to search.
+3. Run **Quick Scan**. If it finds no candidates, check the board for open roles matching your title, location and pay filters.
+4. Choose **Run Verified Scan** to check shortlisted postings. Previously tracked or dismissed roles may be filtered out. A scan with no new candidates can leave your previous report visible.
 
 ## Database Locked
 
